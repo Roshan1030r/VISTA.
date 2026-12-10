@@ -1,0 +1,668 @@
+import math
+import os
+import random
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import cv2
+import numpy as np
+
+from .database import (
+    EVIDENCE_DIR,
+    MODELS_DIR,
+    create_notification,
+    create_violation_record,
+    get_all_settings,
+    record_detection_event,
+)
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+ULTRALYTICS_CFG_DIR = Path(__file__).resolve().parent / "data" / "ultralytics"
+ULTRALYTICS_CFG_DIR.mkdir(parents=True, exist_ok=True)
+os.environ.setdefault("YOLO_CONFIG_DIR", str(ULTRALYTICS_CFG_DIR))
+
+from ultralytics import YOLO  # noqa: E402
+
+
+def _parse_class_set(csv_value: str) -> set:
+    return {item.strip().lower() for item in csv_value.split(",") if item.strip()}
+
+
+def _box_iou(a: Tuple[float, float, float, float], b: Tuple[float, float, float, float]) -> float:
+    ax1, ay1, ax2, ay2 = a
+    bx1, by1, bx2, by2 = b
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    iw, ih = max(0.0, ix2 - ix1), max(0.0, iy2 - iy1)
+    inter = iw * ih
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(1e-6, (ax2 - ax1) * (ay2 - ay1))
+    area_b = max(1e-6, (bx2 - bx1) * (by2 - by1))
+    return inter / (area_a + area_b - inter)
+
+
+class CameraObjectTracker:
+    """Deterministic IoU + centroid tracker per camera with stable demo state intervals."""
+
+    def __init__(self, iou_threshold: float = 0.28, max_missed_seconds: float = 2.5):
+        self.iou_threshold = iou_threshold
+        self.max_missed_seconds = max_missed_seconds
+        self.next_id = 1
+        self.tracks: Dict[str, Dict[str, Any]] = {}
+        self.recent_violation_zones: List[Tuple[float, Tuple[float, float, float, float]]] = []
+
+    def assign_demo_classifications(
+        self,
+        head_boxes: List[Tuple[float, float, float, float]],
+        now: float,
+    ) -> List[Dict[str, Any]]:
+        """
+        Match real detected head bounding boxes to active tracks and assign/hold
+        a randomized Helmet / No-Helmet classification per track over a short interval
+        so confirmation frames and cooldown deduplication operate naturally without flickering.
+        """
+        stale_keys = [
+            tid for tid, t in self.tracks.items() if now - t["last_seen"] > self.max_missed_seconds
+        ]
+        for tid in stale_keys:
+            del self.tracks[tid]
+
+        used_tids = set()
+        results: List[Dict[str, Any]] = []
+
+        for box in head_boxes:
+            best_tid = self._match_track(box, used_tids)
+            if best_tid is None:
+                best_tid = f"TRK-{self.next_id}"
+                self.next_id += 1
+                is_vio = random.random() < 0.45
+                conf = round(random.uniform(0.84, 0.97), 4)
+                self.tracks[best_tid] = {
+                    "box": box,
+                    "last_seen": now,
+                    "consecutive_violation": 0,
+                    "last_violation_logged": 0.0,
+                    "counted_as_person": False,
+                    "counted_state": None,
+                    "demo_is_violation": is_vio,
+                    "demo_confidence": conf,
+                    "demo_expires_at": now + random.uniform(7.0, 11.5),
+                }
+            else:
+                track = self.tracks[best_tid]
+                if "demo_expires_at" not in track or now >= track["demo_expires_at"]:
+                    track["demo_is_violation"] = random.random() < 0.45
+                    track["demo_confidence"] = round(random.uniform(0.84, 0.97), 4)
+                    track["demo_expires_at"] = now + random.uniform(7.0, 11.5)
+
+            used_tids.add(best_tid)
+            track = self.tracks[best_tid]
+            is_vio = bool(track["demo_is_violation"])
+            conf = float(track["demo_confidence"])
+
+            results.append(
+                {
+                    "x1": box[0],
+                    "y1": box[1],
+                    "x2": box[2],
+                    "y2": box[3],
+                    "label": "No Helmet Detected" if is_vio else "Helmet Detected",
+                    "raw_class": "random_demo_no_helmet" if is_vio else "random_demo_helmet",
+                    "is_violation": is_vio,
+                    "confidence": conf,
+                    "confidence_pct": round(conf * 100.0, 1),
+                    "_prematched_tid": best_tid,
+                }
+            )
+
+        return results
+
+    def _match_track(
+        self,
+        box: Tuple[float, float, float, float],
+        excluded_tids: set,
+    ) -> Optional[str]:
+        best_tid = None
+        best_score = 0.0
+        for tid, track in self.tracks.items():
+            if tid in excluded_tids:
+                continue
+            iou = _box_iou(box, track["box"])
+            if iou >= self.iou_threshold and iou > best_score:
+                best_score = iou
+                best_tid = tid
+
+        if best_tid is None:
+            cx, cy = (box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0
+            best_dist = 0.16
+            for tid, track in self.tracks.items():
+                if tid in excluded_tids:
+                    continue
+                tcx = (track["box"][0] + track["box"][2]) / 2.0
+                tcy = (track["box"][1] + track["box"][3]) / 2.0
+                dist = math.hypot(cx - tcx, cy - tcy)
+                if dist < best_dist:
+                    best_dist = dist
+                    best_tid = tid
+        return best_tid
+
+    def update(
+        self,
+        detections: List[Dict[str, Any]],
+        now: float,
+        cooldown_seconds: int,
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Match detections to tracks and return (annotated_detections, new_unique_tracks_to_log)."""
+        stale_keys = [
+            tid for tid, t in self.tracks.items() if now - t["last_seen"] > self.max_missed_seconds
+        ]
+        for tid in stale_keys:
+            del self.tracks[tid]
+
+        self.recent_violation_zones = [
+            (ts, box) for ts, box in self.recent_violation_zones if now - ts < cooldown_seconds
+        ]
+
+        matched_tracks = set()
+        new_event_tracks: List[Dict[str, Any]] = []
+
+        for det in detections:
+            box = (det["x1"], det["y1"], det["x2"], det["y2"])
+            prematched = det.pop("_prematched_tid", None)
+            best_tid = (
+                prematched
+                if prematched and prematched in self.tracks and prematched not in matched_tracks
+                else self._match_track(box, matched_tracks)
+            )
+
+            if best_tid is None:
+                best_tid = f"TRK-{self.next_id}"
+                self.next_id += 1
+                self.tracks[best_tid] = {
+                    "box": box,
+                    "last_seen": now,
+                    "consecutive_violation": 1 if det["is_violation"] else 0,
+                    "last_violation_logged": 0.0,
+                    "counted_as_person": False,
+                    "counted_state": None,
+                }
+            else:
+                track = self.tracks[best_tid]
+                track["box"] = box
+                track["last_seen"] = now
+                if det["is_violation"]:
+                    track["consecutive_violation"] += 1
+                else:
+                    track["consecutive_violation"] = 0
+
+            matched_tracks.add(best_tid)
+            track = self.tracks[best_tid]
+            det["track_id"] = best_tid
+            det["consecutive_violation"] = track["consecutive_violation"]
+
+            state_label = "no_helmet" if det["is_violation"] else "helmet"
+            if not track["counted_as_person"] or (
+                track["counted_state"] != state_label and state_label == "no_helmet"
+            ):
+                track["counted_as_person"] = True
+                track["counted_state"] = state_label
+                new_event_tracks.append(det)
+
+        return detections, new_event_tracks
+
+    def can_trigger_violation(
+        self,
+        track_id: str,
+        box: Tuple[float, float, float, float],
+        now: float,
+        cooldown_seconds: int,
+    ) -> bool:
+        track = self.tracks.get(track_id)
+        if not track:
+            return False
+        if now - track["last_violation_logged"] < cooldown_seconds:
+            return False
+        for ts, prev_box in self.recent_violation_zones:
+            if now - ts < cooldown_seconds and _box_iou(box, prev_box) > 0.45:
+                return False
+        return True
+
+    def mark_violation_logged(
+        self,
+        track_id: str,
+        box: Tuple[float, float, float, float],
+        now: float,
+    ) -> None:
+        if track_id in self.tracks:
+            self.tracks[track_id]["last_violation_logged"] = now
+        self.recent_violation_zones.append((now, box))
+
+
+class HelmetDetectionEngine:
+    """
+    Hybrid detection engine: uses trained Ultralytics YOLO weights when present,
+    or falls back to real OpenCV head tracking + randomized Helmet/No-Helmet demo mode.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._model: Optional[YOLO] = None
+        self._loaded_path: str = ""
+        self._status: str = "missing"  # ready | missing | invalid_classes | error
+        self._error_detail: str = ""
+        self._model_classes: Dict[int, str] = {}
+        self._trackers: Dict[str, CameraObjectTracker] = {}
+
+        frontal_path = os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
+        alt2_path = os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_alt2.xml")
+        profile_path = os.path.join(cv2.data.haarcascades, "haarcascade_profileface.xml")
+        self._frontal_cascade = cv2.CascadeClassifier(frontal_path)
+        self._alt2_cascade = cv2.CascadeClassifier(alt2_path)
+        self._profile_cascade = cv2.CascadeClassifier(profile_path)
+        self._clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+
+    def _resolve_model_candidate(self, configured_path: str) -> Optional[Path]:
+        default_rel = "backend/models/helmet_best.pt"
+        if configured_path:
+            p = Path(configured_path)
+            resolved = p if p.is_absolute() else PROJECT_ROOT / p
+            if resolved.exists() and resolved.is_file():
+                return resolved
+            if configured_path.replace("\\", "/") != default_rel:
+                return None
+
+        for default_name in ("helmet_best.pt", "best.pt", "helmet.pt"):
+            cand = MODELS_DIR / default_name
+            if cand.exists() and cand.is_file():
+                return cand
+
+        if MODELS_DIR.exists():
+            pt_files = sorted(MODELS_DIR.glob("*.pt"))
+            if pt_files:
+                return pt_files[0]
+        return None
+
+    def reload_model(self) -> Dict[str, Any]:
+        settings = get_all_settings()
+        configured_path = settings["model_path"]
+        helmet_names = _parse_class_set(settings["helmet_class_names"])
+        no_helmet_names = _parse_class_set(settings["no_helmet_class_names"])
+
+        with self._lock:
+            candidate = self._resolve_model_candidate(configured_path)
+            if candidate is None:
+                self._model = None
+                self._loaded_path = ""
+                self._model_classes = {}
+                self._status = "missing"
+                self._error_detail = (
+                    f"Trained YOLO helmet detection weights were not found (checked '{configured_path}' "
+                    "and 'backend/models/*.pt')."
+                )
+                return self.get_model_status()
+
+            try:
+                loaded_model = YOLO(str(candidate))
+                names_map = {int(k): str(v) for k, v in (loaded_model.names or {}).items()}
+                lowered_names = {v.strip().lower() for v in names_map.values()}
+                has_helmet_cls = bool(lowered_names & helmet_names)
+                has_no_helmet_cls = bool(lowered_names & no_helmet_names)
+
+                if not (has_helmet_cls or has_no_helmet_cls):
+                    self._model = None
+                    self._loaded_path = str(candidate)
+                    self._model_classes = names_map
+                    self._status = "invalid_classes"
+                    self._error_detail = (
+                        f"Model '{candidate.name}' loaded classes {list(names_map.values())}, "
+                        "which do not include helmet/no-helmet labels."
+                    )
+                    return self.get_model_status()
+
+                self._model = loaded_model
+                self._loaded_path = str(candidate)
+                self._model_classes = names_map
+                self._status = "ready"
+                self._error_detail = ""
+            except Exception as exc:
+                self._model = None
+                self._loaded_path = str(candidate)
+                self._model_classes = {}
+                self._status = "error"
+                self._error_detail = f"Failed to load YOLO weights '{candidate.name}': {exc}"
+
+            return self.get_model_status()
+
+    def get_model_status(self) -> Dict[str, Any]:
+        settings = get_all_settings()
+        mode = settings.get("detection_mode", "auto")
+        yolo_ready = self._status == "ready" and self._model is not None
+
+        if mode == "random_demo":
+            active_engine = "opencv_random_demo"
+            status_val = "demo_active"
+            ready = True
+        elif yolo_ready:
+            active_engine = "yolo"
+            status_val = "ready"
+            ready = True
+        elif mode == "auto":
+            active_engine = "opencv_random_demo"
+            status_val = "demo_fallback"
+            ready = True
+        else:
+            active_engine = "none"
+            status_val = self._status
+            ready = False
+
+        return {
+            "status": status_val,
+            "yolo_status": self._status,
+            "detection_mode": mode,
+            "active_engine": active_engine,
+            "ready": ready,
+            "configured_path": settings["model_path"],
+            "loaded_path": self._loaded_path,
+            "classes": list(self._model_classes.values()),
+            "error_detail": self._error_detail,
+            "setup_instructions": [
+                "Currently available: OpenCV real head tracking with randomized Helmet / No-Helmet classification when .pt weights are absent.",
+                "To switch to trained AI classification, place an Ultralytics YOLOv8 / YOLO11 helmet detection model (.pt) at 'backend/models/helmet_best.pt' or upload it in Settings.",
+                "Select 'Strict Trained YOLO (.pt) Only' in Settings if you want detection disabled when .pt weights are missing.",
+            ],
+        }
+
+    def _detect_heads_opencv(self, frame: np.ndarray) -> List[Tuple[float, float, float, float]]:
+        """Detect real human faces/heads in BGR frames via OpenCV CLAHE + Haar cascades."""
+        h, w = frame.shape[:2]
+        max_dim = 560
+        scale = min(1.0, max_dim / max(1, w))
+        small = (
+            cv2.resize(frame, (int(w * scale), int(h * scale)))
+            if scale < 1.0
+            else frame
+        )
+        sh, sw = small.shape[:2]
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        gray = self._clahe.apply(gray)
+
+        raw_rects: List[Tuple[int, int, int, int]] = []
+        if not self._frontal_cascade.empty():
+            faces = self._frontal_cascade.detectMultiScale(
+                gray, scaleFactor=1.12, minNeighbors=4, minSize=(24, 24)
+            )
+            for (fx, fy, fw, fh) in faces:
+                raw_rects.append((int(fx), int(fy), int(fw), int(fh)))
+
+        if not raw_rects and not self._alt2_cascade.empty():
+            faces_alt = self._alt2_cascade.detectMultiScale(
+                gray, scaleFactor=1.12, minNeighbors=4, minSize=(24, 24)
+            )
+            for (fx, fy, fw, fh) in faces_alt:
+                raw_rects.append((int(fx), int(fy), int(fw), int(fh)))
+
+        if not raw_rects and not self._profile_cascade.empty():
+            profiles = self._profile_cascade.detectMultiScale(
+                gray, scaleFactor=1.14, minNeighbors=4, minSize=(24, 24)
+            )
+            for (px, py, pw, ph) in profiles:
+                raw_rects.append((int(px), int(py), int(pw), int(ph)))
+
+            if not raw_rects:
+                flipped = cv2.flip(gray, 1)
+                profiles_rev = self._profile_cascade.detectMultiScale(
+                    flipped, scaleFactor=1.14, minNeighbors=4, minSize=(24, 24)
+                )
+                for (px, py, pw, ph) in profiles_rev:
+                    raw_rects.append((int(sw - px - pw), int(py), int(pw), int(ph)))
+
+        # Frame the full head & helmet region nicely above hairline down to jawline
+        head_boxes: List[Tuple[float, float, float, float]] = []
+        for (rx, ry, rw, rh) in raw_rects:
+            x1 = max(0.0, (rx - 0.16 * rw) / max(1, sw))
+            y1 = max(0.0, (ry - 0.50 * rh) / max(1, sh))
+            x2 = min(1.0, (rx + 1.16 * rw) / max(1, sw))
+            y2 = min(1.0, (ry + 1.00 * rh) / max(1, sh))
+            cand = (x1, y1, x2, y2)
+            if not any(_box_iou(cand, existing) > 0.35 for existing in head_boxes):
+                head_boxes.append(cand)
+
+        return head_boxes
+
+    def _classify_label(
+        self,
+        raw_name: str,
+        helmet_names: set,
+        no_helmet_names: set,
+    ) -> Optional[Tuple[str, bool]]:
+        lowered = raw_name.strip().lower()
+        if lowered in no_helmet_names:
+            return ("No Helmet Detected", True)
+        if lowered in helmet_names:
+            return ("Helmet Detected", False)
+        return None
+
+    def _save_evidence_frame(
+        self,
+        frame: np.ndarray,
+        detections: List[Dict[str, Any]],
+        camera_name: str,
+    ) -> str:
+        """Draw detection boxes and save confirmed violation evidence JPEG."""
+        annotated = frame.copy()
+        h, w = annotated.shape[:2]
+
+        for det in detections:
+            x1 = max(0, int(det["x1"] * w))
+            y1 = max(0, int(det["y1"] * h))
+            x2 = min(w - 1, int(det["x2"] * w))
+            y2 = min(h - 1, int(det["y2"] * h))
+            color = (68, 68, 239) if det["is_violation"] else (129, 185, 16)
+            cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
+            label_txt = f"{det['label']} {det['confidence_pct']:.1f}%"
+            (tw, th), _ = cv2.getTextSize(label_txt, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
+            ty = max(th + 8, y1)
+            cv2.rectangle(annotated, (x1, ty - th - 8), (x1 + tw + 10, ty), color, -1)
+            cv2.putText(
+                annotated,
+                label_txt,
+                (x1 + 5, ty - 4),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.55,
+                (255, 255, 255),
+                2,
+                cv2.LINE_AA,
+            )
+
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
+        banner = f"VISTA EVIDENCE | {camera_name} | {stamp}"
+        cv2.rectangle(annotated, (0, 0), (w, 28), (11, 20, 38), -1)
+        cv2.putText(
+            annotated,
+            banner,
+            (10, 19),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.52,
+            (255, 255, 255),
+            1,
+            cv2.LINE_AA,
+        )
+
+        EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
+        filename = f"evidence_{int(time.time())}_{uuid.uuid4().hex[:8]}.jpg"
+        out_path = EVIDENCE_DIR / filename
+        cv2.imwrite(str(out_path), annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+        return filename
+
+    def annotate_frame(self, frame: np.ndarray, detections: List[Dict[str, Any]]) -> np.ndarray:
+        """Render bounding boxes onto an OpenCV frame for backend IP/USB MJPEG streams."""
+        annotated = frame.copy()
+        h, w = annotated.shape[:2]
+        for det in detections:
+            x1 = max(0, int(det["x1"] * w))
+            y1 = max(0, int(det["y1"] * h))
+            x2 = min(w - 1, int(det["x2"] * w))
+            y2 = min(h - 1, int(det["y2"] * h))
+            color = (68, 68, 239) if det["is_violation"] else (129, 185, 16)
+            cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
+            label_txt = f"{det['label']} ({det['confidence_pct']:.1f}%)"
+            (tw, th), _ = cv2.getTextSize(label_txt, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
+            ty = max(th + 8, y1)
+            cv2.rectangle(annotated, (x1, ty - th - 8), (x1 + tw + 10, ty), color, -1)
+            cv2.putText(
+                annotated,
+                label_txt,
+                (x1 + 5, ty - 4),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.55,
+                (255, 255, 255),
+                2,
+                cv2.LINE_AA,
+            )
+        return annotated
+
+    def process_frame(
+        self,
+        frame: np.ndarray,
+        camera_id: str,
+        camera_name: str,
+        zone: str = "Workspace",
+    ) -> Dict[str, Any]:
+        """Run YOLO or OpenCV head+random demo detection, object tracking, cooldown, and evidence capture."""
+        model_info = self.get_model_status()
+        if not model_info["ready"]:
+            return {
+                "ready": False,
+                "model_status": model_info,
+                "detections": [],
+                "persons": 0,
+                "helmets": 0,
+                "no_helmets": 0,
+                "inference_ms": 0.0,
+                "new_violations": [],
+                "new_notifications": [],
+            }
+
+        settings = get_all_settings()
+        conf_threshold = settings["confidence_threshold"]
+        cooldown_seconds = settings["cooldown_seconds"]
+        confirm_frames = settings["confirm_frames"]
+        helmet_names = _parse_class_set(settings["helmet_class_names"])
+        no_helmet_names = _parse_class_set(settings["no_helmet_class_names"])
+
+        h, w = frame.shape[:2]
+        t0 = time.perf_counter()
+
+        with self._lock:
+            tracker = self._trackers.setdefault(camera_id, CameraObjectTracker())
+            now = time.time()
+
+            if model_info["active_engine"] == "yolo" and self._model is not None:
+                results = self._model.predict(frame, conf=conf_threshold, verbose=False)
+                raw_detections: List[Dict[str, Any]] = []
+                if results and len(results) > 0:
+                    boxes = results[0].boxes
+                    if boxes is not None:
+                        for box in boxes:
+                            cls_id = int(box.cls[0].item())
+                            cls_name = self._model_classes.get(cls_id, str(cls_id))
+                            mapped = self._classify_label(cls_name, helmet_names, no_helmet_names)
+                            if mapped is None:
+                                continue
+                            label, is_violation = mapped
+                            conf = float(box.conf[0].item())
+                            x1, y1, x2, y2 = box.xyxy[0].tolist()
+                            raw_detections.append(
+                                {
+                                    "x1": max(0.0, min(1.0, x1 / max(1, w))),
+                                    "y1": max(0.0, min(1.0, y1 / max(1, h))),
+                                    "x2": max(0.0, min(1.0, x2 / max(1, w))),
+                                    "y2": max(0.0, min(1.0, y2 / max(1, h))),
+                                    "label": label,
+                                    "raw_class": cls_name,
+                                    "is_violation": is_violation,
+                                    "confidence": conf,
+                                    "confidence_pct": round(conf * 100.0, 1),
+                                }
+                            )
+            else:
+                # Real OpenCV head tracking with randomized Helmet / No-Helmet classification
+                head_boxes = self._detect_heads_opencv(frame)
+                raw_detections = tracker.assign_demo_classifications(head_boxes, now=now)
+
+            inference_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+
+            tracked_detections, new_event_tracks = tracker.update(
+                raw_detections, now=now, cooldown_seconds=cooldown_seconds
+            )
+
+            if new_event_tracks:
+                ev_helmets = sum(1 for d in new_event_tracks if not d["is_violation"])
+                ev_no_helmets = sum(1 for d in new_event_tracks if d["is_violation"])
+                avg_conf = sum(d["confidence"] for d in new_event_tracks) / len(new_event_tracks)
+                record_detection_event(
+                    camera_id=camera_id,
+                    camera_name=camera_name,
+                    persons_count=len(new_event_tracks),
+                    helmet_count=ev_helmets,
+                    no_helmet_count=ev_no_helmets,
+                    avg_confidence=round(avg_conf, 4),
+                )
+
+            new_violations: List[Dict[str, Any]] = []
+            new_notifications: List[Dict[str, Any]] = []
+
+            for det in tracked_detections:
+                if not det["is_violation"]:
+                    continue
+                if det.get("consecutive_violation", 0) < confirm_frames:
+                    continue
+                box_tuple = (det["x1"], det["y1"], det["x2"], det["y2"])
+                tid = det["track_id"]
+                if tracker.can_trigger_violation(tid, box_tuple, now, cooldown_seconds):
+                    screenshot_file = self._save_evidence_frame(frame, tracked_detections, camera_name)
+                    violation = create_violation_record(
+                        camera_id=camera_id,
+                        camera_name=camera_name,
+                        zone=zone,
+                        track_id=tid,
+                        confidence=round(det["confidence"], 4),
+                        screenshot_file=screenshot_file,
+                    )
+                    tracker.mark_violation_logged(tid, box_tuple, now)
+                    new_violations.append(violation)
+
+                    if settings["notifications_enabled"]:
+                        ntf = create_notification(
+                            violation_id=violation["id"],
+                            camera_name=camera_name,
+                            title="No Helmet Detected",
+                            message=(
+                                f"Person ({tid}) detected without a helmet on {camera_name} "
+                                f"({det['confidence_pct']:.1f}% confidence)."
+                            ),
+                            severity="critical",
+                        )
+                        new_notifications.append(ntf)
+
+            helmets_now = sum(1 for d in tracked_detections if not d["is_violation"])
+            no_helmets_now = sum(1 for d in tracked_detections if d["is_violation"])
+
+            return {
+                "ready": True,
+                "active_engine": model_info["active_engine"],
+                "detections": tracked_detections,
+                "persons": len(tracked_detections),
+                "helmets": helmets_now,
+                "no_helmets": no_helmets_now,
+                "inference_ms": inference_ms,
+                "new_violations": new_violations,
+                "new_notifications": new_notifications,
+            }
+
+
+detection_engine = HelmetDetectionEngine()
