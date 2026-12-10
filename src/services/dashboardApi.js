@@ -223,6 +223,28 @@ export function deleteRecording(recordingId) {
   });
 }
 
+export function listPhotos() {
+  return apiRequest('/photos');
+}
+
+export function capturePhoto(payload) {
+  return apiRequest('/photos/capture', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function getPhotoImageUrl(photoId, download = false) {
+  return `${BASE}/photos/${encodeURIComponent(photoId)}/image${download ? '?download=1' : ''}`;
+}
+
+export function deletePhoto(photoId) {
+  return apiRequest(`/photos/${encodeURIComponent(photoId)}`, {
+    method: 'DELETE',
+  });
+}
+
 /**
  * Play a short alert tone via Web Audio API when optional sound alerts are enabled.
  */

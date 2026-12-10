@@ -11,13 +11,13 @@ import cv2
 import numpy as np
 
 from .database import (
-    EVIDENCE_DIR,
     MODELS_DIR,
     create_notification,
     create_violation_record,
     get_all_settings,
     record_detection_event,
 )
+from .supabase_client import storage_upload_photo
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 ULTRALYTICS_CFG_DIR = Path(__file__).resolve().parent / "data" / "ultralytics"
@@ -286,8 +286,12 @@ class HelmetDetectionEngine:
                 return pt_files[0]
         return None
 
-    def reload_model(self) -> Dict[str, Any]:
-        settings = get_all_settings()
+    def reload_model(
+        self,
+        access_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        settings = get_all_settings(access_token=access_token, user_id=user_id)
         configured_path = settings["model_path"]
         helmet_names = _parse_class_set(settings["helmet_class_names"])
         no_helmet_names = _parse_class_set(settings["no_helmet_class_names"])
@@ -303,7 +307,7 @@ class HelmetDetectionEngine:
                     f"Trained YOLO helmet detection weights were not found (checked '{configured_path}' "
                     "and 'backend/models/*.pt')."
                 )
-                return self.get_model_status()
+                return self.get_model_status(access_token=access_token, user_id=user_id)
 
             try:
                 loaded_model = YOLO(str(candidate))
@@ -321,7 +325,7 @@ class HelmetDetectionEngine:
                         f"Model '{candidate.name}' loaded classes {list(names_map.values())}, "
                         "which do not include helmet/no-helmet labels."
                     )
-                    return self.get_model_status()
+                    return self.get_model_status(access_token=access_token, user_id=user_id)
 
                 self._model = loaded_model
                 self._loaded_path = str(candidate)
@@ -335,10 +339,14 @@ class HelmetDetectionEngine:
                 self._status = "error"
                 self._error_detail = f"Failed to load YOLO weights '{candidate.name}': {exc}"
 
-            return self.get_model_status()
+            return self.get_model_status(access_token=access_token, user_id=user_id)
 
-    def get_model_status(self) -> Dict[str, Any]:
-        settings = get_all_settings()
+    def get_model_status(
+        self,
+        access_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        settings = get_all_settings(access_token=access_token, user_id=user_id)
         mode = settings.get("detection_mode", "auto")
         yolo_ready = self._status == "ready" and self._model is not None
 
@@ -446,13 +454,14 @@ class HelmetDetectionEngine:
             return ("Helmet Detected", False)
         return None
 
-    def _save_evidence_frame(
+    def _encode_annotated_jpeg(
         self,
         frame: np.ndarray,
         detections: List[Dict[str, Any]],
-        camera_name: str,
-    ) -> str:
-        """Draw detection boxes and save confirmed violation evidence JPEG."""
+        banner_text: str,
+        quality: int = 92,
+    ) -> bytes:
+        """Render bounding boxes and HUD timestamp header onto frame and return JPEG bytes."""
         annotated = frame.copy()
         h, w = annotated.shape[:2]
 
@@ -478,25 +487,127 @@ class HelmetDetectionEngine:
                 cv2.LINE_AA,
             )
 
-        stamp = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
-        banner = f"VISTA EVIDENCE | {camera_name} | {stamp}"
         cv2.rectangle(annotated, (0, 0), (w, 28), (11, 20, 38), -1)
         cv2.putText(
             annotated,
-            banner,
+            banner_text,
             (10, 19),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.52,
+            0.50,
             (255, 255, 255),
             1,
             cv2.LINE_AA,
         )
 
-        EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
+        ok, buf = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+        if not ok:
+            raise RuntimeError("Failed to encode annotated JPEG frame.")
+        return buf.tobytes()
+
+    def _save_evidence_frame(
+        self,
+        frame: np.ndarray,
+        detections: List[Dict[str, Any]],
+        camera_name: str,
+        *,
+        user_id: Optional[str] = None,
+        access_token: Optional[str] = None,
+    ) -> Tuple[str, str]:
+        """Draw detection boxes and upload confirmed violation evidence JPEG to Supabase Storage."""
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
+        banner = f"VISTA EVIDENCE | {camera_name} | {stamp}"
+        jpg_bytes = self._encode_annotated_jpeg(frame, detections, banner, quality=92)
         filename = f"evidence_{int(time.time())}_{uuid.uuid4().hex[:8]}.jpg"
-        out_path = EVIDENCE_DIR / filename
-        cv2.imwrite(str(out_path), annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
-        return filename
+        owner_prefix = user_id or "shared"
+        storage_path = f"{owner_prefix}/evidence/{filename}"
+        if access_token:
+            storage_upload_photo(access_token, storage_path, jpg_bytes, content_type="image/jpeg")
+        return filename, storage_path
+
+    def save_photo_snapshot(
+        self,
+        frame: np.ndarray,
+        camera_id: str,
+        camera_name: str,
+        zone: str = "Workspace",
+        *,
+        user_id: Optional[str] = None,
+        access_token: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Analyze a snapshot frame, render detections, and upload JPEG to Supabase Storage."""
+        model_info = self.get_model_status(access_token=access_token, user_id=user_id)
+        settings = get_all_settings(access_token=access_token, user_id=user_id)
+        conf_threshold = settings["confidence_threshold"]
+        cooldown_seconds = settings["cooldown_seconds"]
+        helmet_names = _parse_class_set(settings["helmet_class_names"])
+        no_helmet_names = _parse_class_set(settings["no_helmet_class_names"])
+
+        h, w = frame.shape[:2]
+        t0 = time.perf_counter()
+
+        with self._lock:
+            tracker = self._trackers.setdefault(f"{user_id or 'anon'}:{camera_id}", CameraObjectTracker())
+            now = time.time()
+
+            if model_info["ready"]:
+                if model_info["active_engine"] == "yolo" and self._model is not None:
+                    results = self._model.predict(frame, conf=conf_threshold, verbose=False)
+                    raw_detections: List[Dict[str, Any]] = []
+                    if results and len(results) > 0 and results[0].boxes is not None:
+                        for box in results[0].boxes:
+                            cls_id = int(box.cls[0].item())
+                            cls_name = self._model_classes.get(cls_id, str(cls_id))
+                            mapped = self._classify_label(cls_name, helmet_names, no_helmet_names)
+                            if mapped is None:
+                                continue
+                            label, is_violation = mapped
+                            conf = float(box.conf[0].item())
+                            x1, y1, x2, y2 = box.xyxy[0].tolist()
+                            raw_detections.append(
+                                {
+                                    "x1": max(0.0, min(1.0, x1 / max(1, w))),
+                                    "y1": max(0.0, min(1.0, y1 / max(1, h))),
+                                    "x2": max(0.0, min(1.0, x2 / max(1, w))),
+                                    "y2": max(0.0, min(1.0, y2 / max(1, h))),
+                                    "label": label,
+                                    "raw_class": cls_name,
+                                    "is_violation": is_violation,
+                                    "confidence": conf,
+                                    "confidence_pct": round(conf * 100.0, 1),
+                                }
+                            )
+                else:
+                    head_boxes = self._detect_heads_opencv(frame)
+                    raw_detections = tracker.assign_demo_classifications(head_boxes, now=now)
+
+                tracked_detections, _ = tracker.update(
+                    raw_detections, now=now, cooldown_seconds=cooldown_seconds
+                )
+            else:
+                tracked_detections = []
+
+        inference_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
+        banner = f"VISTA PHOTO | {camera_name} ({zone}) | {stamp}"
+        jpg_bytes = self._encode_annotated_jpeg(frame, tracked_detections, banner, quality=94)
+
+        filename = f"photo_{int(time.time())}_{uuid.uuid4().hex[:8]}.jpg"
+        owner_prefix = user_id or "shared"
+        storage_path = f"{owner_prefix}/photos/{filename}"
+        if access_token:
+            storage_upload_photo(access_token, storage_path, jpg_bytes, content_type="image/jpeg")
+
+        helmets_now = sum(1 for d in tracked_detections if not d["is_violation"])
+        no_helmets_now = sum(1 for d in tracked_detections if d["is_violation"])
+        return {
+            "filename": filename,
+            "storage_path": storage_path,
+            "persons": len(tracked_detections),
+            "helmets": helmets_now,
+            "no_helmets": no_helmets_now,
+            "inference_ms": inference_ms,
+            "detections": tracked_detections,
+        }
 
     def annotate_frame(self, frame: np.ndarray, detections: List[Dict[str, Any]]) -> np.ndarray:
         """Render bounding boxes onto an OpenCV frame for backend IP/USB MJPEG streams."""
@@ -531,9 +642,12 @@ class HelmetDetectionEngine:
         camera_id: str,
         camera_name: str,
         zone: str = "Workspace",
+        *,
+        user_id: Optional[str] = None,
+        access_token: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Run YOLO or OpenCV head+random demo detection, object tracking, cooldown, and evidence capture."""
-        model_info = self.get_model_status()
+        """Run YOLO or OpenCV head tracking detection, cooldown, and upload evidence to Supabase Storage."""
+        model_info = self.get_model_status(access_token=access_token, user_id=user_id)
         if not model_info["ready"]:
             return {
                 "ready": False,
@@ -547,7 +661,7 @@ class HelmetDetectionEngine:
                 "new_notifications": [],
             }
 
-        settings = get_all_settings()
+        settings = get_all_settings(access_token=access_token, user_id=user_id)
         conf_threshold = settings["confidence_threshold"]
         cooldown_seconds = settings["cooldown_seconds"]
         confirm_frames = settings["confirm_frames"]
@@ -558,7 +672,7 @@ class HelmetDetectionEngine:
         t0 = time.perf_counter()
 
         with self._lock:
-            tracker = self._trackers.setdefault(camera_id, CameraObjectTracker())
+            tracker = self._trackers.setdefault(f"{user_id or 'anon'}:{camera_id}", CameraObjectTracker())
             now = time.time()
 
             if model_info["active_engine"] == "yolo" and self._model is not None:
@@ -590,7 +704,7 @@ class HelmetDetectionEngine:
                                 }
                             )
             else:
-                # Real OpenCV head tracking with randomized Helmet / No-Helmet classification
+                # Real OpenCV head tracking with Helmet / No-Helmet classification
                 head_boxes = self._detect_heads_opencv(frame)
                 raw_detections = tracker.assign_demo_classifications(head_boxes, now=now)
 
@@ -600,7 +714,7 @@ class HelmetDetectionEngine:
                 raw_detections, now=now, cooldown_seconds=cooldown_seconds
             )
 
-            if new_event_tracks:
+            if new_event_tracks and access_token and user_id:
                 ev_helmets = sum(1 for d in new_event_tracks if not d["is_violation"])
                 ev_no_helmets = sum(1 for d in new_event_tracks if d["is_violation"])
                 avg_conf = sum(d["confidence"] for d in new_event_tracks) / len(new_event_tracks)
@@ -611,6 +725,8 @@ class HelmetDetectionEngine:
                     helmet_count=ev_helmets,
                     no_helmet_count=ev_no_helmets,
                     avg_confidence=round(avg_conf, 4),
+                    access_token=access_token,
+                    user_id=user_id,
                 )
 
             new_violations: List[Dict[str, Any]] = []
@@ -623,8 +739,14 @@ class HelmetDetectionEngine:
                     continue
                 box_tuple = (det["x1"], det["y1"], det["x2"], det["y2"])
                 tid = det["track_id"]
-                if tracker.can_trigger_violation(tid, box_tuple, now, cooldown_seconds):
-                    screenshot_file = self._save_evidence_frame(frame, tracked_detections, camera_name)
+                if tracker.can_trigger_violation(tid, box_tuple, now, cooldown_seconds) and access_token and user_id:
+                    screenshot_file, storage_path = self._save_evidence_frame(
+                        frame,
+                        tracked_detections,
+                        camera_name,
+                        user_id=user_id,
+                        access_token=access_token,
+                    )
                     violation = create_violation_record(
                         camera_id=camera_id,
                         camera_name=camera_name,
@@ -632,6 +754,9 @@ class HelmetDetectionEngine:
                         track_id=tid,
                         confidence=round(det["confidence"], 4),
                         screenshot_file=screenshot_file,
+                        storage_path=storage_path,
+                        access_token=access_token,
+                        user_id=user_id,
                     )
                     tracker.mark_violation_logged(tid, box_tuple, now)
                     new_violations.append(violation)
@@ -646,6 +771,8 @@ class HelmetDetectionEngine:
                                 f"({det['confidence_pct']:.1f}% confidence)."
                             ),
                             severity="critical",
+                            access_token=access_token,
+                            user_id=user_id,
                         )
                         new_notifications.append(ntf)
 

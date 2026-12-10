@@ -9,6 +9,7 @@ import {
   Eye,
   EyeOff,
   AlertCircle,
+  CheckCircle2,
   Loader2,
 } from 'lucide-react';
 import VistaLogo from '../components/VistaLogo';
@@ -16,12 +17,13 @@ import {
   SECURITY_QUESTIONS,
   isValidGmail,
   loginUser,
+  resendConfirmationEmail,
   signupUser,
 } from '../services/authApi';
 import './AuthPage.css';
 
 /**
- * VISTA Authentication portal featuring tabbed Login and Sign Up backed by local FastAPI storage.
+ * VISTA Authentication portal featuring tabbed Login and Sign Up backed by Supabase Auth & Postgres.
  */
 export default function AuthPage({ initialTab = 'login', onAuthSuccess, onBackHome }) {
   const [activeTab, setActiveTab] = useState(initialTab === 'signup' ? 'signup' : 'login');
@@ -43,6 +45,9 @@ export default function AuthPage({ initialTab = 'login', onAuthSuccess, onBackHo
   const [showConfirmPw, setShowConfirmPw] = useState(false);
 
   const [errorMsg, setErrorMsg] = useState('');
+  const [infoMsg, setInfoMsg] = useState('');
+  const [pendingConfirmEmail, setPendingConfirmEmail] = useState('');
+  const [resending, setResending] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   const switchTab = (nextTab) => {
@@ -64,6 +69,7 @@ export default function AuthPage({ initialTab = 'login', onAuthSuccess, onBackHo
     }
 
     setSubmitting(true);
+    setInfoMsg('');
     try {
       const user = await loginUser({
         email: loginEmail,
@@ -72,7 +78,11 @@ export default function AuthPage({ initialTab = 'login', onAuthSuccess, onBackHo
       });
       onAuthSuccess(user);
     } catch (err) {
-      setErrorMsg(err.message || 'Unable to authenticate. Please try again.');
+      const msg = err.message || 'Unable to authenticate. Please try again.';
+      setErrorMsg(msg);
+      if (msg.toLowerCase().includes('confirm your gmail')) {
+        setPendingConfirmEmail(loginEmail.trim().toLowerCase());
+      }
     } finally {
       setSubmitting(false);
     }
@@ -104,8 +114,9 @@ export default function AuthPage({ initialTab = 'login', onAuthSuccess, onBackHo
     }
 
     setSubmitting(true);
+    setInfoMsg('');
     try {
-      const user = await signupUser({
+      const result = await signupUser({
         fullName,
         email: signupEmail,
         password: signupPassword,
@@ -113,11 +124,34 @@ export default function AuthPage({ initialTab = 'login', onAuthSuccess, onBackHo
         securityQuestion,
         securityAnswer,
       });
-      onAuthSuccess(user);
+      if (result.confirmationRequired) {
+        const cleaned = signupEmail.trim().toLowerCase();
+        setLoginEmail(cleaned);
+        setPendingConfirmEmail(cleaned);
+        setInfoMsg(result.message);
+        setActiveTab('login');
+      } else {
+        onAuthSuccess(result.user);
+      }
     } catch (err) {
       setErrorMsg(err.message || 'Unable to create account. Please try again.');
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleResendVerification = async () => {
+    const emailTarget = pendingConfirmEmail || loginEmail;
+    if (!isValidGmail(emailTarget)) return;
+    setResending(true);
+    setErrorMsg('');
+    try {
+      const res = await resendConfirmationEmail(emailTarget);
+      setInfoMsg(res.message || `Verification email resent to ${emailTarget}.`);
+    } catch (err) {
+      setErrorMsg(err.message || 'Unable to resend verification email right now.');
+    } finally {
+      setResending(false);
     }
   };
 
@@ -141,7 +175,7 @@ export default function AuthPage({ initialTab = 'login', onAuthSuccess, onBackHo
               letterSpacing: '0.08em',
             }}
           >
-            LOCAL SECURE ACCESS
+            SUPABASE SECURE ACCESS
           </span>
         </div>
 
@@ -160,7 +194,7 @@ export default function AuthPage({ initialTab = 'login', onAuthSuccess, onBackHo
             <p className="auth-card__subtitle">
               {activeTab === 'login'
                 ? 'Sign in to access the VISTA platform workspace'
-                : 'Create your local VISTA platform account'}
+                : 'Create your VISTA platform account'}
             </p>
           </div>
 
@@ -185,10 +219,47 @@ export default function AuthPage({ initialTab = 'login', onAuthSuccess, onBackHo
             </button>
           </div>
 
+          {infoMsg && (
+            <div className="auth-info-box" role="status" style={{ marginBottom: '16px' }}>
+              <div style={{ display: 'flex', alignItems: 'flex-start', gap: '9px' }}>
+                <CheckCircle2 size={17} style={{ flexShrink: 0, marginTop: '2px' }} />
+                <span>{infoMsg}</span>
+              </div>
+              {pendingConfirmEmail && (
+                <div>
+                  <button
+                    type="button"
+                    className="auth-switch-link"
+                    onClick={handleResendVerification}
+                    disabled={resending}
+                    style={{ marginLeft: 26, fontSize: '0.8rem' }}
+                  >
+                    {resending ? 'Resending verification...' : 'Resend confirmation email'}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
           {errorMsg && (
             <div className="auth-error-box" role="alert" style={{ marginBottom: '16px' }}>
               <AlertCircle size={17} style={{ flexShrink: 0, marginTop: '1px' }} />
-              <span>{errorMsg}</span>
+              <div style={{ flex: 1 }}>
+                <span>{errorMsg}</span>
+                {pendingConfirmEmail && errorMsg.toLowerCase().includes('confirm') && (
+                  <div style={{ marginTop: 6 }}>
+                    <button
+                      type="button"
+                      className="auth-switch-link"
+                      onClick={handleResendVerification}
+                      disabled={resending}
+                      style={{ marginLeft: 0, fontSize: '0.8rem' }}
+                    >
+                      {resending ? 'Resending verification...' : 'Resend confirmation email'}
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
           )}
 

@@ -1,32 +1,20 @@
-import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
 from backend import auth, storage
 from backend.main import app
+from backend.tests.fake_supabase import FakeSupabaseHarness
 
 
-class TestVistaLocalAuth(unittest.TestCase):
+class TestVistaSupabaseAuth(unittest.TestCase):
     def setUp(self):
         self.tmp_dir = tempfile.TemporaryDirectory()
         self.data_dir = Path(self.tmp_dir.name)
-        self.users_file = self.data_dir / "users.json"
-        self.secret_file = self.data_dir / ".secret_key"
-        self.revoked_file = self.data_dir / "revoked_tokens.json"
-
-        self.patches = [
-            patch.object(storage, "DATA_DIR", self.data_dir),
-            patch.object(storage, "USERS_FILE", self.users_file),
-            patch.object(storage, "SECRET_KEY_FILE", self.secret_file),
-            patch.object(storage, "REVOKED_TOKENS_FILE", self.revoked_file),
-        ]
-        for p in self.patches:
-            p.start()
-
+        self.harness = FakeSupabaseHarness(confirm_required=False)
+        self.patches = self.harness.install(self.data_dir)
         storage.ensure_data_dir()
         self.client = TestClient(app)
 
@@ -52,24 +40,45 @@ class TestVistaLocalAuth(unittest.TestCase):
         res_dash = self.client.get("/api/dashboard/session")
         self.assertEqual(res_dash.status_code, 401)
 
-    def test_signup_hashes_secrets_and_authenticates(self):
+    def test_signup_stores_profile_and_argon2_security_answer_in_supabase(self):
         res = self.client.post("/api/auth/signup", json=self._sample_signup())
         self.assertEqual(res.status_code, 201)
         body = res.json()
+        self.assertFalse(body["confirmation_required"])
         self.assertEqual(body["user"]["full_name"], "Alex Rivera")
         self.assertEqual(body["user"]["email"], "alex.vista@gmail.com")
         self.assertIn("vista_session", res.cookies)
 
-        # Verify backend/data/users.json stores Argon2 hashes, never plain text
-        stored = json.loads(self.users_file.read_text(encoding="utf-8"))
-        self.assertEqual(len(stored), 1)
-        record = stored[0]
-        self.assertNotEqual(record["password_hash"], "StrongPassword!123")
-        self.assertTrue(record["password_hash"].startswith("$argon2"))
-        self.assertNotEqual(record["security_answer_hash"], "Lincoln High")
-        self.assertTrue(record["security_answer_hash"].startswith("$argon2"))
-        self.assertTrue(auth.verify_secret(record["password_hash"], "StrongPassword!123"))
-        self.assertTrue(auth.verify_secret(record["security_answer_hash"], "lincoln high"))
+        profiles = self.harness.tables["profiles"]
+        self.assertEqual(len(profiles), 1)
+        profile = profiles[0]
+        self.assertEqual(profile["security_question"], "What was the name of your first school?")
+        self.assertTrue(profile["security_answer_hash"].startswith("$argon2"))
+        self.assertTrue(auth.verify_secret(profile["security_answer_hash"], "lincoln high"))
+
+    def test_signup_pending_email_confirmation_flow(self):
+        self.harness.confirm_required = True
+        res = self.client.post("/api/auth/signup", json=self._sample_signup(email="pending.vista@gmail.com"))
+        self.assertEqual(res.status_code, 201)
+        body = res.json()
+        self.assertTrue(body["confirmation_required"])
+
+        # Login before email confirm fails cleanly with 403
+        blocked = self.client.post(
+            "/api/auth/login",
+            json={"email": "pending.vista@gmail.com", "password": "StrongPassword!123", "remember_me": False},
+        )
+        self.assertEqual(blocked.status_code, 403)
+
+        # Simulate clicking Supabase Gmail confirmation link -> login completes security profile sync
+        self.harness.users_by_email["pending.vista@gmail.com"]["confirmed"] = True
+        ok_login = self.client.post(
+            "/api/auth/login",
+            json={"email": "pending.vista@gmail.com", "password": "StrongPassword!123", "remember_me": True},
+        )
+        self.assertEqual(ok_login.status_code, 200)
+        profile = self.harness.tables["profiles"][0]
+        self.assertTrue(auth.verify_secret(profile["security_answer_hash"], "lincoln high"))
 
     def test_gmail_and_password_validation(self):
         bad_email = self._sample_signup(email="alex@yahoo.com")
@@ -85,7 +94,6 @@ class TestVistaLocalAuth(unittest.TestCase):
         res1 = self.client.post("/api/auth/signup", json=self._sample_signup())
         self.assertEqual(res1.status_code, 201)
 
-        # Case-variant Gmail must still be rejected as duplicate
         res2 = self.client.post(
             "/api/auth/signup",
             json=self._sample_signup(email="Alex.Vista@Gmail.com"),
@@ -96,21 +104,18 @@ class TestVistaLocalAuth(unittest.TestCase):
         self.client.post("/api/auth/signup", json=self._sample_signup())
         self.client.post("/api/auth/logout")
 
-        # Incorrect password fails
         bad_login = self.client.post(
             "/api/auth/login",
             json={"email": "alex.vista@gmail.com", "password": "WrongPassword", "remember_me": True},
         )
         self.assertEqual(bad_login.status_code, 401)
 
-        # Unknown account fails
         unknown_login = self.client.post(
             "/api/auth/login",
             json={"email": "nobody@gmail.com", "password": "StrongPassword!123", "remember_me": False},
         )
         self.assertEqual(unknown_login.status_code, 401)
 
-        # Correct login succeeds and sets session cookie
         good_login = self.client.post(
             "/api/auth/login",
             json={"email": "alex.vista@gmail.com", "password": "StrongPassword!123", "remember_me": True},
@@ -119,7 +124,7 @@ class TestVistaLocalAuth(unittest.TestCase):
         session_cookie = good_login.cookies.get("vista_session")
         self.assertIsNotNone(session_cookie)
 
-        # Simulate server restart (new TestClient reading persisted .secret_key & users.json)
+        # Simulate server restart verifying JWKS signature + persisted Supabase profile
         fresh_client = TestClient(app)
         fresh_client.cookies.set("vista_session", session_cookie)
         me_res = fresh_client.get("/api/auth/me")
@@ -129,7 +134,6 @@ class TestVistaLocalAuth(unittest.TestCase):
         dash_res = fresh_client.get("/api/dashboard/session")
         self.assertEqual(dash_res.status_code, 200)
 
-        # Logout clears session cookie and revokes access
         out_res = fresh_client.post("/api/auth/logout")
         self.assertEqual(out_res.status_code, 200)
         after_logout = fresh_client.get("/api/auth/me")

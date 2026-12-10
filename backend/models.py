@@ -78,6 +78,16 @@ class UserPublic(BaseModel):
 class AuthResponse(BaseModel):
     message: str
     user: UserPublic
+    confirmation_required: bool = False
+
+
+class ResendConfirmationRequest(BaseModel):
+    email: str
+
+    @field_validator("email")
+    @classmethod
+    def check_gmail(cls, v: str) -> str:
+        return validate_gmail_address(v)
 
 
 class CameraCreateRequest(BaseModel):

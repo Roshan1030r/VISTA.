@@ -1,18 +1,29 @@
-import sqlite3
 import threading
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+
+from .supabase_client import (
+    SupabaseError,
+    rest_delete,
+    rest_insert,
+    rest_select,
+    rest_update,
+)
 
 BACKEND_DIR = Path(__file__).resolve().parent
 DATA_DIR = BACKEND_DIR / "data"
-DB_PATH = DATA_DIR / "vista.db"
 EVIDENCE_DIR = DATA_DIR / "evidence"
+PHOTOS_DIR = DATA_DIR / "photos"
 RECORDINGS_DIR = DATA_DIR / "recordings"
 MODELS_DIR = BACKEND_DIR / "models"
 
-_db_lock = threading.RLock()
+_settings_cache_lock = threading.Lock()
+_settings_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_workspace_lock = threading.Lock()
+_initialized_users: set = set()
 
 DEFAULT_SETTINGS: Dict[str, str] = {
     "detection_mode": "auto",
@@ -31,265 +42,243 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def get_connection() -> sqlite3.Connection:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA foreign_keys=ON;")
-    return conn
-
-
 def init_database() -> None:
-    """Create SQLite tables, default settings, and initial browser camera entry if empty."""
+    """Ensure local model weights and temporary media directories exist."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
-    RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
 
-    with _db_lock:
-        conn = get_connection()
+
+def _format_settings_dict(raw: Dict[str, str]) -> Dict[str, Any]:
+    merged = dict(DEFAULT_SETTINGS)
+    merged.update({k: str(v) for k, v in raw.items() if k in DEFAULT_SETTINGS})
+    return {
+        "detection_mode": merged["detection_mode"],
+        "model_path": merged["model_path"],
+        "confidence_threshold": float(merged["confidence_threshold"]),
+        "cooldown_seconds": int(float(merged["cooldown_seconds"])),
+        "confirm_frames": int(float(merged["confirm_frames"])),
+        "notifications_enabled": merged["notifications_enabled"].lower() == "true",
+        "sound_alerts_enabled": merged["sound_alerts_enabled"].lower() == "true",
+        "helmet_class_names": merged["helmet_class_names"],
+        "no_helmet_class_names": merged["no_helmet_class_names"],
+    }
+
+
+def _cache_key(user_id: Optional[str]) -> str:
+    return user_id or "_global"
+
+
+def ensure_user_workspace(user_id: str, access_token: str) -> None:
+    """Seed default Primary Webcam camera and user_settings in Supabase for new users."""
+    if not user_id or not access_token:
+        return
+    with _workspace_lock:
+        if user_id in _initialized_users:
+            return
         try:
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS cameras (
-                    id TEXT PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    source_type TEXT NOT NULL,
-                    source_uri TEXT NOT NULL,
-                    zone TEXT NOT NULL,
-                    is_active INTEGER NOT NULL DEFAULT 1,
-                    status TEXT NOT NULL DEFAULT 'disconnected',
-                    last_error TEXT NOT NULL DEFAULT '',
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
+            cams = rest_select(
+                "cameras",
+                jwt=access_token,
+                params={"select": "id", "limit": "1"},
+            )
+            if not cams:
+                now = utc_now_iso()
+                rest_insert(
+                    "cameras",
+                    jwt=access_token,
+                    payload={
+                        "id": f"cam_{uuid.uuid4().hex[:10]}",
+                        "user_id": user_id,
+                        "name": "Primary Webcam",
+                        "source_type": "browser_webcam",
+                        "source_uri": "default",
+                        "zone": "Local Workstation",
+                        "is_active": 1,
+                        "status": "disconnected",
+                        "last_error": "",
+                        "created_at": now,
+                        "updated_at": now,
+                    },
+                )
 
-                CREATE TABLE IF NOT EXISTS detection_events (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    camera_id TEXT NOT NULL,
-                    camera_name TEXT NOT NULL,
-                    persons_count INTEGER NOT NULL,
-                    helmet_count INTEGER NOT NULL,
-                    no_helmet_count INTEGER NOT NULL,
-                    avg_confidence REAL NOT NULL,
-                    recorded_at TEXT NOT NULL
-                );
+            existing_settings = rest_select(
+                "user_settings",
+                jwt=access_token,
+                params={"select": "key"},
+            )
+            existing_keys = {row["key"] for row in existing_settings}
+            missing = [
+                {"user_id": user_id, "key": k, "value": v}
+                for k, v in DEFAULT_SETTINGS.items()
+                if k not in existing_keys
+            ]
+            if missing:
+                rest_insert(
+                    "user_settings",
+                    jwt=access_token,
+                    payload=missing,
+                    upsert=True,
+                    on_conflict="user_id,key",
+                )
+            _initialized_users.add(user_id)
+        except SupabaseError:
+            # Allow caller to proceed cleanly even if seeding retried next request
+            pass
 
-                CREATE TABLE IF NOT EXISTS violations (
-                    id TEXT PRIMARY KEY,
-                    camera_id TEXT NOT NULL,
-                    camera_name TEXT NOT NULL,
-                    zone TEXT NOT NULL,
-                    track_id TEXT NOT NULL,
-                    confidence REAL NOT NULL,
-                    screenshot_file TEXT NOT NULL,
-                    status TEXT NOT NULL DEFAULT 'unreviewed',
-                    detected_at TEXT NOT NULL
-                );
 
-                CREATE TABLE IF NOT EXISTS notifications (
-                    id TEXT PRIMARY KEY,
-                    violation_id TEXT,
-                    camera_name TEXT NOT NULL,
-                    title TEXT NOT NULL,
-                    message TEXT NOT NULL,
-                    severity TEXT NOT NULL DEFAULT 'critical',
-                    is_read INTEGER NOT NULL DEFAULT 0,
-                    created_at TEXT NOT NULL
-                );
+# ---- Settings Helpers (Supabase public.user_settings) ----
 
-                CREATE TABLE IF NOT EXISTS settings (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL
-                );
+def get_all_settings(
+    access_token: Optional[str] = None,
+    user_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    if not access_token:
+        return _format_settings_dict({})
 
-                CREATE TABLE IF NOT EXISTS recordings (
-                    id TEXT PRIMARY KEY,
-                    camera_id TEXT NOT NULL,
-                    camera_name TEXT NOT NULL,
-                    zone TEXT NOT NULL,
-                    duration_seconds INTEGER NOT NULL,
-                    persons_detected INTEGER NOT NULL DEFAULT 0,
-                    helmets_detected INTEGER NOT NULL DEFAULT 0,
-                    violations_count INTEGER NOT NULL DEFAULT 0,
-                    video_file TEXT NOT NULL,
-                    recorded_at TEXT NOT NULL
-                );
+    ckey = _cache_key(user_id)
+    now = time.time()
+    with _settings_cache_lock:
+        cached = _settings_cache.get(ckey)
+        if cached and cached[0] > now:
+            return dict(cached[1])
 
-                CREATE INDEX IF NOT EXISTS idx_events_recorded_at ON detection_events(recorded_at);
-                CREATE INDEX IF NOT EXISTS idx_violations_detected_at ON violations(detected_at);
-                CREATE INDEX IF NOT EXISTS idx_notifications_created_at ON notifications(created_at);
-                CREATE INDEX IF NOT EXISTS idx_recordings_recorded_at ON recordings(recorded_at);
-                """
+    raw: Dict[str, str] = {}
+    try:
+        rows = rest_select(
+            "user_settings",
+            jwt=access_token,
+            params={"select": "key,value"},
+        )
+        raw = {str(r["key"]): str(r["value"]) for r in rows}
+    except SupabaseError:
+        pass
+
+    formatted = _format_settings_dict(raw)
+    with _settings_cache_lock:
+        _settings_cache[ckey] = (now + 8.0, formatted)
+    return dict(formatted)
+
+
+def update_settings(
+    updates: Dict[str, Any],
+    access_token: Optional[str] = None,
+    user_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    if access_token and user_id:
+        rows_to_upsert = []
+        now = utc_now_iso()
+        for key, val in updates.items():
+            if key not in DEFAULT_SETTINGS:
+                continue
+            str_val = ("true" if val else "false") if isinstance(val, bool) else str(val)
+            rows_to_upsert.append(
+                {
+                    "user_id": user_id,
+                    "key": key,
+                    "value": str_val,
+                    "updated_at": now,
+                }
+            )
+        if rows_to_upsert:
+            rest_insert(
+                "user_settings",
+                jwt=access_token,
+                payload=rows_to_upsert,
+                upsert=True,
+                on_conflict="user_id,key",
             )
 
-            for key, val in DEFAULT_SETTINGS.items():
-                conn.execute(
-                    "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
-                    (key, val),
-                )
+    with _settings_cache_lock:
+        _settings_cache.pop(_cache_key(user_id), None)
+        _settings_cache.pop("_global", None)
 
-            cam_count = conn.execute("SELECT COUNT(*) FROM cameras").fetchone()[0]
-            if cam_count == 0:
-                now = utc_now_iso()
-                conn.execute(
-                    """
-                    INSERT INTO cameras (id, name, source_type, source_uri, zone, is_active, status, last_error, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        "cam_browser_default",
-                        "Primary Webcam",
-                        "browser_webcam",
-                        "default",
-                        "Local Workstation",
-                        1,
-                        "disconnected",
-                        "",
-                        now,
-                        now,
-                    ),
-                )
-            else:
-                # Reset transient runtime connection states cleanly on server startup
-                conn.execute("UPDATE cameras SET status = 'disconnected', last_error = ''")
-
-            conn.commit()
-        finally:
-            conn.close()
+    return get_all_settings(access_token=access_token, user_id=user_id)
 
 
+# ---- Camera Helpers (Supabase public.cameras) ----
 
-# ---- Settings Helpers ----
-
-def get_all_settings() -> Dict[str, Any]:
-    with _db_lock:
-        conn = get_connection()
-        try:
-            try:
-                rows = conn.execute("SELECT key, value FROM settings").fetchall()
-                raw = {r["key"]: r["value"] for r in rows}
-            except sqlite3.OperationalError:
-                raw = {}
-            for k, v in DEFAULT_SETTINGS.items():
-                raw.setdefault(k, v)
-            return {
-                "detection_mode": raw["detection_mode"],
-                "model_path": raw["model_path"],
-                "confidence_threshold": float(raw["confidence_threshold"]),
-                "cooldown_seconds": int(float(raw["cooldown_seconds"])),
-                "confirm_frames": int(float(raw["confirm_frames"])),
-                "notifications_enabled": raw["notifications_enabled"].lower() == "true",
-                "sound_alerts_enabled": raw["sound_alerts_enabled"].lower() == "true",
-                "helmet_class_names": raw["helmet_class_names"],
-                "no_helmet_class_names": raw["no_helmet_class_names"],
-            }
-        finally:
-            conn.close()
+def list_cameras(access_token: Optional[str] = None) -> List[Dict[str, Any]]:
+    if not access_token:
+        return []
+    return rest_select(
+        "cameras",
+        jwt=access_token,
+        params={"select": "*", "order": "created_at.asc"},
+    )
 
 
-
-def update_settings(updates: Dict[str, Any]) -> Dict[str, Any]:
-    with _db_lock:
-        conn = get_connection()
-        try:
-            for key, val in updates.items():
-                if key not in DEFAULT_SETTINGS:
-                    continue
-                if isinstance(val, bool):
-                    str_val = "true" if val else "false"
-                else:
-                    str_val = str(val)
-                conn.execute(
-                    "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    (key, str_val),
-                )
-            conn.commit()
-        finally:
-            conn.close()
-
-    return get_all_settings()
+def get_camera(camera_id: str, access_token: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    if not access_token or not camera_id:
+        return None
+    rows = rest_select(
+        "cameras",
+        jwt=access_token,
+        params={"id": f"eq.{camera_id}", "select": "*", "limit": "1"},
+    )
+    return rows[0] if rows else None
 
 
-# ---- Camera Helpers ----
-
-def list_cameras() -> List[Dict[str, Any]]:
-    with _db_lock:
-        conn = get_connection()
-        try:
-            rows = conn.execute("SELECT * FROM cameras ORDER BY created_at ASC").fetchall()
-            return [dict(r) for r in rows]
-        finally:
-            conn.close()
-
-
-
-def get_camera(camera_id: str) -> Optional[Dict[str, Any]]:
-    with _db_lock:
-        conn = get_connection()
-        try:
-            row = conn.execute("SELECT * FROM cameras WHERE id = ?", (camera_id,)).fetchone()
-            return dict(row) if row else None
-        finally:
-            conn.close()
-
-
-
-def create_camera(name: str, source_type: str, source_uri: str, zone: str) -> Dict[str, Any]:
+def create_camera(
+    name: str,
+    source_type: str,
+    source_uri: str,
+    zone: str,
+    *,
+    access_token: str,
+    user_id: str,
+) -> Dict[str, Any]:
     cam_id = f"cam_{uuid.uuid4().hex[:10]}"
     now = utc_now_iso()
-    with _db_lock:
-        conn = get_connection()
-        try:
-            conn.execute(
-                """
-                INSERT INTO cameras (id, name, source_type, source_uri, zone, is_active, status, last_error, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, 1, 'disconnected', '', ?, ?)
-                """,
-                (cam_id, name.strip(), source_type, source_uri.strip(), zone.strip(), now, now),
-            )
-            conn.commit()
-        finally:
-            conn.close()
+    rows = rest_insert(
+        "cameras",
+        jwt=access_token,
+        payload={
+            "id": cam_id,
+            "user_id": user_id,
+            "name": name.strip(),
+            "source_type": source_type,
+            "source_uri": source_uri.strip(),
+            "zone": zone.strip(),
+            "is_active": 1,
+            "status": "disconnected",
+            "last_error": "",
+            "created_at": now,
+            "updated_at": now,
+        },
+    )
+    return rows[0]
 
-    return get_camera(cam_id)  # type: ignore[return-value]
 
-
-def update_camera(camera_id: str, fields: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def update_camera(
+    camera_id: str,
+    fields: Dict[str, Any],
+    access_token: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    if not access_token or not camera_id:
+        return None
     allowed = {"name", "source_type", "source_uri", "zone", "is_active", "status", "last_error"}
     filtered = {k: v for k, v in fields.items() if k in allowed and v is not None}
     if not filtered:
-        return get_camera(camera_id)
+        return get_camera(camera_id, access_token=access_token)
     filtered["updated_at"] = utc_now_iso()
-
-    assignments = ", ".join(f"{k} = ?" for k in filtered.keys())
-    values = list(filtered.values()) + [camera_id]
-
-    with _db_lock:
-        conn = get_connection()
-        try:
-            conn.execute(f"UPDATE cameras SET {assignments} WHERE id = ?", values)
-            conn.commit()
-        finally:
-            conn.close()
-
-    return get_camera(camera_id)
+    rows = rest_update(
+        "cameras",
+        jwt=access_token,
+        values=filtered,
+        filters={"id": f"eq.{camera_id}"},
+    )
+    return rows[0] if rows else None
 
 
-def delete_camera(camera_id: str) -> bool:
-    with _db_lock:
-        conn = get_connection()
-        try:
-            cur = conn.execute("DELETE FROM cameras WHERE id = ?", (camera_id,))
-            conn.commit()
-            return cur.rowcount > 0
-        finally:
-            conn.close()
+def delete_camera(camera_id: str, access_token: Optional[str] = None) -> bool:
+    if not access_token or not camera_id:
+        return False
+    deleted = rest_delete("cameras", jwt=access_token, filters={"id": f"eq.{camera_id}"})
+    return len(deleted) > 0
 
 
-
-# ---- Detection Events & Violations ----
+# ---- Detection Events & Violations (Supabase Postgres) ----
 
 def record_detection_event(
     camera_id: str,
@@ -298,23 +287,32 @@ def record_detection_event(
     helmet_count: int,
     no_helmet_count: int,
     avg_confidence: float,
+    *,
+    access_token: Optional[str] = None,
+    user_id: Optional[str] = None,
 ) -> None:
-    if persons_count <= 0:
+    if persons_count <= 0 or not access_token or not user_id:
         return
-    with _db_lock:
-        conn = get_connection()
-        try:
-            conn.execute(
-                """
-                INSERT INTO detection_events (camera_id, camera_name, persons_count, helmet_count, no_helmet_count, avg_confidence, recorded_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (camera_id, camera_name, persons_count, helmet_count, no_helmet_count, avg_confidence, utc_now_iso()),
-            )
-            conn.commit()
-        finally:
-            conn.close()
+    rest_insert(
+        "detection_events",
+        jwt=access_token,
+        payload={
+            "user_id": user_id,
+            "camera_id": camera_id,
+            "camera_name": camera_name,
+            "persons_count": int(persons_count),
+            "helmet_count": int(helmet_count),
+            "no_helmet_count": int(no_helmet_count),
+            "avg_confidence": float(avg_confidence),
+            "recorded_at": utc_now_iso(),
+        },
+    )
 
+
+def _normalize_violation(row: Dict[str, Any]) -> Dict[str, Any]:
+    out = dict(row)
+    out["confidence"] = float(out.get("confidence") or 0.0)
+    return out
 
 
 def create_violation_record(
@@ -324,25 +322,32 @@ def create_violation_record(
     track_id: str,
     confidence: float,
     screenshot_file: str,
+    storage_path: str = "",
+    *,
+    access_token: Optional[str] = None,
+    user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
+    if not access_token or not user_id:
+        raise RuntimeError("Authenticated Supabase session required to save violation.")
     vio_id = f"vio_{uuid.uuid4().hex[:12]}"
-    now = utc_now_iso()
-    with _db_lock:
-        conn = get_connection()
-        try:
-            conn.execute(
-                """
-                INSERT INTO violations (id, camera_id, camera_name, zone, track_id, confidence, screenshot_file, status, detected_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 'unreviewed', ?)
-                """,
-                (vio_id, camera_id, camera_name, zone, track_id, confidence, screenshot_file, now),
-            )
-            conn.commit()
-            row = conn.execute("SELECT * FROM violations WHERE id = ?", (vio_id,)).fetchone()
-            return dict(row)
-        finally:
-            conn.close()
-
+    rows = rest_insert(
+        "violations",
+        jwt=access_token,
+        payload={
+            "id": vio_id,
+            "user_id": user_id,
+            "camera_id": camera_id,
+            "camera_name": camera_name,
+            "zone": zone,
+            "track_id": track_id,
+            "confidence": float(confidence),
+            "screenshot_file": screenshot_file,
+            "storage_path": storage_path or screenshot_file,
+            "status": "unreviewed",
+            "detected_at": utc_now_iso(),
+        },
+    )
+    return _normalize_violation(rows[0])
 
 
 def list_violations(
@@ -352,91 +357,150 @@ def list_violations(
     date_from: str = "",
     date_to: str = "",
     limit: int = 100,
+    access_token: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    clauses: List[str] = []
-    params: List[Any] = []
-
-    if search.strip():
-        like = f"%{search.strip()}%"
-        clauses.append("(id LIKE ? OR camera_name LIKE ? OR zone LIKE ? OR track_id LIKE ?)")
-        params.extend([like, like, like, like])
+    if not access_token:
+        return []
+    params: Dict[str, str] = {
+        "select": "*",
+        "order": "detected_at.desc",
+        "limit": str(max(1, min(limit, 500))),
+    }
     if camera_id.strip():
-        clauses.append("camera_id = ?")
-        params.append(camera_id.strip())
+        params["camera_id"] = f"eq.{camera_id.strip()}"
     if status.strip():
-        clauses.append("status = ?")
-        params.append(status.strip())
+        params["status"] = f"eq.{status.strip()}"
+    if search.strip():
+        q = search.strip().replace("*", "").replace(",", " ")
+        params["or"] = f"(id.ilike.*{q}*,camera_name.ilike.*{q}*,zone.ilike.*{q}*,track_id.ilike.*{q}*)"
+
+    and_filters: List[str] = []
     if date_from.strip():
-        clauses.append("detected_at >= ?")
-        params.append(date_from.strip())
+        and_filters.append(f"detected_at.gte.{date_from.strip()}")
     if date_to.strip():
-        clauses.append("detected_at <= ?")
-        params.append(f"{date_to.strip()}T23:59:59Z")
+        and_filters.append(f"detected_at.lte.{date_to.strip()}T23:59:59Z")
+    if and_filters:
+        params["and"] = f"({','.join(and_filters)})"
 
-    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-    params.append(max(1, min(limit, 500)))
-
-    with _db_lock:
-        conn = get_connection()
-        try:
-            rows = conn.execute(
-                f"SELECT * FROM violations {where_sql} ORDER BY detected_at DESC LIMIT ?",
-                params,
-            ).fetchall()
-            return [dict(r) for r in rows]
-        finally:
-            conn.close()
+    rows = rest_select("violations", jwt=access_token, params=params)
+    return [_normalize_violation(r) for r in rows]
 
 
-
-def get_violation(violation_id: str) -> Optional[Dict[str, Any]]:
-    with _db_lock:
-        conn = get_connection()
-        try:
-            row = conn.execute("SELECT * FROM violations WHERE id = ?", (violation_id,)).fetchone()
-            return dict(row) if row else None
-        finally:
-            conn.close()
-
-
-
-def update_violation_status(violation_id: str, new_status: str) -> Optional[Dict[str, Any]]:
-    with _db_lock:
-        conn = get_connection()
-        try:
-            conn.execute(
-                "UPDATE violations SET status = ? WHERE id = ?",
-                (new_status, violation_id),
-            )
-            conn.commit()
-            row = conn.execute("SELECT * FROM violations WHERE id = ?", (violation_id,)).fetchone()
-            return dict(row) if row else None
-        finally:
-            conn.close()
+def get_violation(
+    violation_id: str,
+    access_token: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    if not access_token or not violation_id:
+        return None
+    rows = rest_select(
+        "violations",
+        jwt=access_token,
+        params={"id": f"eq.{violation_id}", "select": "*", "limit": "1"},
+    )
+    return _normalize_violation(rows[0]) if rows else None
 
 
-
-def delete_violation(violation_id: str) -> Optional[str]:
-    with _db_lock:
-        conn = get_connection()
-        try:
-            row = conn.execute(
-                "SELECT screenshot_file FROM violations WHERE id = ?",
-                (violation_id,),
-            ).fetchone()
-            if not row:
-                return None
-            filename = row["screenshot_file"]
-            conn.execute("DELETE FROM violations WHERE id = ?", (violation_id,))
-            conn.execute("DELETE FROM notifications WHERE violation_id = ?", (violation_id,))
-            conn.commit()
-            return filename
-        finally:
-            conn.close()
+def update_violation_status(
+    violation_id: str,
+    new_status: str,
+    access_token: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    if not access_token or not violation_id:
+        return None
+    rows = rest_update(
+        "violations",
+        jwt=access_token,
+        values={"status": new_status},
+        filters={"id": f"eq.{violation_id}"},
+    )
+    return _normalize_violation(rows[0]) if rows else None
 
 
+def delete_violation(
+    violation_id: str,
+    access_token: Optional[str] = None,
+) -> Optional[str]:
+    if not access_token or not violation_id:
+        return None
+    deleted = rest_delete("violations", jwt=access_token, filters={"id": f"eq.{violation_id}"})
+    if not deleted:
+        return None
+    row = deleted[0]
+    return str(row.get("storage_path") or row.get("screenshot_file") or "")
 
-# ---- Notifications ----
+
+# ---- Captured Photos (Supabase Postgres + Storage) ----
+
+def create_photo_record(
+    camera_id: str,
+    camera_name: str,
+    zone: str,
+    persons_detected: int,
+    helmets_detected: int,
+    no_helmets_detected: int,
+    image_file: str,
+    storage_path: str,
+    *,
+    access_token: str,
+    user_id: str,
+) -> Dict[str, Any]:
+    photo_id = f"pho_{uuid.uuid4().hex[:12]}"
+    rows = rest_insert(
+        "photos",
+        jwt=access_token,
+        payload={
+            "id": photo_id,
+            "user_id": user_id,
+            "camera_id": camera_id,
+            "camera_name": camera_name,
+            "zone": zone,
+            "persons_detected": int(persons_detected),
+            "helmets_detected": int(helmets_detected),
+            "no_helmets_detected": int(no_helmets_detected),
+            "image_file": image_file,
+            "storage_path": storage_path,
+            "captured_at": utc_now_iso(),
+        },
+    )
+    return rows[0]
+
+
+def list_photos(limit: int = 60, access_token: Optional[str] = None) -> List[Dict[str, Any]]:
+    if not access_token:
+        return []
+    return rest_select(
+        "photos",
+        jwt=access_token,
+        params={
+            "select": "*",
+            "order": "captured_at.desc",
+            "limit": str(max(1, min(limit, 200))),
+        },
+    )
+
+
+def get_photo(photo_id: str, access_token: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    if not access_token or not photo_id:
+        return None
+    rows = rest_select(
+        "photos",
+        jwt=access_token,
+        params={"id": f"eq.{photo_id}", "select": "*", "limit": "1"},
+    )
+    return rows[0] if rows else None
+
+
+def delete_photo(photo_id: str, access_token: Optional[str] = None) -> Optional[str]:
+    if not access_token or not photo_id:
+        return None
+    deleted = rest_delete("photos", jwt=access_token, filters={"id": f"eq.{photo_id}"})
+    if not deleted:
+        return None
+    row = deleted[0]
+    return str(row.get("storage_path") or row.get("image_file") or "")
+
+
+# ---- Notifications (Supabase public.notifications) ----
 
 def create_notification(
     violation_id: Optional[str],
@@ -444,275 +508,286 @@ def create_notification(
     title: str,
     message: str,
     severity: str = "critical",
+    *,
+    access_token: Optional[str] = None,
+    user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
+    if not access_token or not user_id:
+        raise RuntimeError("Authenticated Supabase session required to save notification.")
     ntf_id = f"ntf_{uuid.uuid4().hex[:12]}"
-    now = utc_now_iso()
-    with _db_lock:
-        conn = get_connection()
-        try:
-            conn.execute(
-                """
-                INSERT INTO notifications (id, violation_id, camera_name, title, message, severity, is_read, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, 0, ?)
-                """,
-                (ntf_id, violation_id, camera_name, title, message, severity, now),
-            )
-            conn.commit()
-            row = conn.execute("SELECT * FROM notifications WHERE id = ?", (ntf_id,)).fetchone()
-            return dict(row)
-        finally:
-            conn.close()
+    rows = rest_insert(
+        "notifications",
+        jwt=access_token,
+        payload={
+            "id": ntf_id,
+            "user_id": user_id,
+            "violation_id": violation_id,
+            "camera_name": camera_name,
+            "title": title,
+            "message": message,
+            "severity": severity,
+            "is_read": False,
+            "created_at": utc_now_iso(),
+        },
+    )
+    row = dict(rows[0])
+    row["is_read"] = 1 if row.get("is_read") else 0
+    return row
 
 
-
-def list_notifications(limit: int = 100) -> Dict[str, Any]:
-    with _db_lock:
-        conn = get_connection()
-        try:
-            rows = conn.execute(
-                "SELECT * FROM notifications ORDER BY created_at DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
-            unread = conn.execute("SELECT COUNT(*) FROM notifications WHERE is_read = 0").fetchone()[0]
-            return {
-                "items": [dict(r) for r in rows],
-                "unread_count": int(unread),
-            }
-        finally:
-            conn.close()
-
-
-
-def mark_notification_read(ntf_id: str) -> None:
-    with _db_lock:
-        conn = get_connection()
-        try:
-            conn.execute("UPDATE notifications SET is_read = 1 WHERE id = ?", (ntf_id,))
-            conn.commit()
-        finally:
-            conn.close()
+def list_notifications(
+    limit: int = 100,
+    access_token: Optional[str] = None,
+) -> Dict[str, Any]:
+    if not access_token:
+        return {"items": [], "unread_count": 0}
+    rows = rest_select(
+        "notifications",
+        jwt=access_token,
+        params={
+            "select": "*",
+            "order": "created_at.desc",
+            "limit": str(max(1, min(limit, 200))),
+        },
+    )
+    items = []
+    unread = 0
+    for r in rows:
+        item = dict(r)
+        is_read_bool = bool(item.get("is_read"))
+        item["is_read"] = 1 if is_read_bool else 0
+        if not is_read_bool:
+            unread += 1
+        items.append(item)
+    return {"items": items, "unread_count": unread}
 
 
-
-def mark_all_notifications_read() -> None:
-    with _db_lock:
-        conn = get_connection()
-        try:
-            conn.execute("UPDATE notifications SET is_read = 1 WHERE is_read = 0")
-            conn.commit()
-        finally:
-            conn.close()
-
-
-
-def delete_notification(ntf_id: str) -> bool:
-    with _db_lock:
-        conn = get_connection()
-        try:
-            cur = conn.execute("DELETE FROM notifications WHERE id = ?", (ntf_id,))
-            conn.commit()
-            return cur.rowcount > 0
-        finally:
-            conn.close()
+def mark_notification_read(ntf_id: str, access_token: Optional[str] = None) -> None:
+    if not access_token or not ntf_id:
+        return
+    rest_update(
+        "notifications",
+        jwt=access_token,
+        values={"is_read": True},
+        filters={"id": f"eq.{ntf_id}"},
+    )
 
 
-
-# ---- Overview & Analytics Aggregations ----
-
-def get_overview_stats() -> Dict[str, Any]:
-    with _db_lock:
-        conn = get_connection()
-        try:
-            totals = conn.execute(
-                """
-                SELECT
-                    COALESCE(SUM(persons_count), 0) AS total_persons,
-                    COALESCE(SUM(helmet_count), 0) AS helmet_detected,
-                    COALESCE(SUM(no_helmet_count), 0) AS no_helmet_detected
-                FROM detection_events
-                """
-            ).fetchone()
-            total_persons = int(totals["total_persons"])
-            helmet_detected = int(totals["helmet_detected"])
-            no_helmet_detected = int(totals["no_helmet_detected"])
-
-            total_violations = int(conn.execute("SELECT COUNT(*) FROM violations").fetchone()[0])
-            active_cameras = int(
-                conn.execute("SELECT COUNT(*) FROM cameras WHERE status = 'connected'").fetchone()[0]
-            )
-            unread_notifications = int(
-                conn.execute("SELECT COUNT(*) FROM notifications WHERE is_read = 0").fetchone()[0]
-            )
-            compliance_pct = (
-                round((helmet_detected / total_persons) * 100.0, 1) if total_persons > 0 else 0.0
-            )
-
-            recent_rows = conn.execute(
-                "SELECT * FROM violations ORDER BY detected_at DESC LIMIT 6"
-            ).fetchall()
-
-            return {
-                "total_persons_detected": total_persons,
-                "helmet_detected": helmet_detected,
-                "no_helmet_detected": no_helmet_detected,
-                "total_violations": total_violations,
-                "active_cameras": active_cameras,
-                "safety_compliance_percentage": compliance_pct,
-                "unread_notifications": unread_notifications,
-                "recent_violations": [dict(r) for r in recent_rows],
-            }
-        finally:
-            conn.close()
+def mark_all_notifications_read(access_token: Optional[str] = None) -> None:
+    if not access_token:
+        return
+    rest_update(
+        "notifications",
+        jwt=access_token,
+        values={"is_read": True},
+        filters={"is_read": "eq.false"},
+    )
 
 
+def delete_notification(ntf_id: str, access_token: Optional[str] = None) -> bool:
+    if not access_token or not ntf_id:
+        return False
+    deleted = rest_delete("notifications", jwt=access_token, filters={"id": f"eq.{ntf_id}"})
+    return len(deleted) > 0
 
-def get_analytics_summary(period: str = "daily") -> Dict[str, Any]:
-    """Compute real SQLite detection statistics grouped by daily, weekly, or monthly buckets."""
+
+# ---- Overview & Analytics Aggregations (Supabase Postgres) ----
+
+def _parse_iso_dt(value: str) -> datetime:
+    cleaned = value.replace("Z", "+00:00")
+    try:
+        return datetime.fromisoformat(cleaned).astimezone(timezone.utc)
+    except ValueError:
+        return datetime.now(timezone.utc)
+
+
+def get_overview_stats(access_token: Optional[str] = None) -> Dict[str, Any]:
+    if not access_token:
+        return {
+            "total_persons_detected": 0,
+            "helmet_detected": 0,
+            "no_helmet_detected": 0,
+            "total_violations": 0,
+            "active_cameras": 0,
+            "safety_compliance_percentage": 0.0,
+            "unread_notifications": 0,
+            "recent_violations": [],
+        }
+
+    events = rest_select(
+        "detection_events",
+        jwt=access_token,
+        params={"select": "persons_count,helmet_count,no_helmet_count"},
+    )
+    total_persons = sum(int(e.get("persons_count") or 0) for e in events)
+    helmet_detected = sum(int(e.get("helmet_count") or 0) for e in events)
+    no_helmet_detected = sum(int(e.get("no_helmet_count") or 0) for e in events)
+
+    violations = rest_select(
+        "violations",
+        jwt=access_token,
+        params={"select": "*", "order": "detected_at.desc"},
+    )
+    cams = rest_select(
+        "cameras",
+        jwt=access_token,
+        params={"select": "id,status", "status": "eq.connected"},
+    )
+    unread_ntfs = rest_select(
+        "notifications",
+        jwt=access_token,
+        params={"select": "id", "is_read": "eq.false"},
+    )
+
+    compliance_pct = (
+        round((helmet_detected / total_persons) * 100.0, 1) if total_persons > 0 else 0.0
+    )
+
+    return {
+        "total_persons_detected": total_persons,
+        "helmet_detected": helmet_detected,
+        "no_helmet_detected": no_helmet_detected,
+        "total_violations": len(violations),
+        "active_cameras": len(cams),
+        "safety_compliance_percentage": compliance_pct,
+        "unread_notifications": len(unread_ntfs),
+        "recent_violations": [_normalize_violation(v) for v in violations[:6]],
+    }
+
+
+def _bucket_label(dt: datetime, period: str) -> str:
+    if period == "monthly":
+        return dt.strftime("%Y-%m")
+    if period == "weekly":
+        return dt.strftime("%Y-W%W")
+    return dt.strftime("%Y-%m-%d")
+
+
+def get_analytics_summary(
+    period: str = "daily",
+    access_token: Optional[str] = None,
+) -> Dict[str, Any]:
     now = datetime.now(timezone.utc)
     if period == "monthly":
-        since = (now - timedelta(days=365)).isoformat().replace("+00:00", "Z")
-        bucket_expr = "substr(recorded_at, 1, 7)"  # YYYY-MM
-        vio_bucket_expr = "substr(detected_at, 1, 7)"
+        since_dt = now - timedelta(days=365)
     elif period == "weekly":
-        since = (now - timedelta(days=84)).isoformat().replace("+00:00", "Z")
-        bucket_expr = "strftime('%Y-W%W', recorded_at)"
-        vio_bucket_expr = "strftime('%Y-W%W', detected_at)"
+        since_dt = now - timedelta(days=84)
     else:
         period = "daily"
-        since = (now - timedelta(days=14)).isoformat().replace("+00:00", "Z")
-        bucket_expr = "substr(recorded_at, 1, 10)"  # YYYY-MM-DD
-        vio_bucket_expr = "substr(detected_at, 1, 10)"
+        since_dt = now - timedelta(days=14)
+    since = since_dt.isoformat().replace("+00:00", "Z")
 
-    with _db_lock:
-        conn = get_connection()
-        try:
-            agg = conn.execute(
-                """
-                SELECT
-                    COALESCE(SUM(persons_count), 0) AS total_persons,
-                    COALESCE(SUM(helmet_count), 0) AS helmet_detected,
-                    COALESCE(SUM(no_helmet_count), 0) AS no_helmet_detected
-                FROM detection_events
-                WHERE recorded_at >= ?
-                """,
-                (since,),
-            ).fetchone()
-            total_persons = int(agg["total_persons"])
-            helmet_detected = int(agg["helmet_detected"])
-            no_helmet_detected = int(agg["no_helmet_detected"])
-            total_violations = int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM violations WHERE detected_at >= ?",
-                    (since,),
-                ).fetchone()[0]
-            )
-            compliance_pct = (
-                round((helmet_detected / total_persons) * 100.0, 1) if total_persons > 0 else 0.0
-            )
+    if not access_token:
+        return {
+            "period": period,
+            "since": since,
+            "totals": {
+                "total_persons_detected": 0,
+                "helmet_detected": 0,
+                "no_helmet_detected": 0,
+                "total_violations": 0,
+                "safety_compliance_percentage": 0.0,
+            },
+            "series": [],
+            "by_camera": [],
+            "violations": [],
+        }
 
-            series_rows = conn.execute(
-                f"""
-                SELECT
-                    {bucket_expr} AS bucket,
-                    COALESCE(SUM(persons_count), 0) AS persons,
-                    COALESCE(SUM(helmet_count), 0) AS helmets,
-                    COALESCE(SUM(no_helmet_count), 0) AS no_helmets
-                FROM detection_events
-                WHERE recorded_at >= ?
-                GROUP BY bucket
-                ORDER BY bucket ASC
-                """,
-                (since,),
-            ).fetchall()
+    events = rest_select(
+        "detection_events",
+        jwt=access_token,
+        params={
+            "select": "persons_count,helmet_count,no_helmet_count,recorded_at",
+            "recorded_at": f"gte.{since}",
+        },
+    )
+    violations = rest_select(
+        "violations",
+        jwt=access_token,
+        params={
+            "select": "*",
+            "detected_at": f"gte.{since}",
+            "order": "detected_at.desc",
+            "limit": "200",
+        },
+    )
 
-            vio_bucket_rows = conn.execute(
-                f"""
-                SELECT {vio_bucket_expr} AS bucket, COUNT(*) AS violations
-                FROM violations
-                WHERE detected_at >= ?
-                GROUP BY bucket
-                """,
-                (since,),
-            ).fetchall()
-            vio_map = {r["bucket"]: int(r["violations"]) for r in vio_bucket_rows}
+    total_persons = sum(int(e.get("persons_count") or 0) for e in events)
+    helmet_detected = sum(int(e.get("helmet_count") or 0) for e in events)
+    no_helmet_detected = sum(int(e.get("no_helmet_count") or 0) for e in events)
+    total_violations = len(violations)
+    compliance_pct = (
+        round((helmet_detected / total_persons) * 100.0, 1) if total_persons > 0 else 0.0
+    )
 
-            series = []
-            seen_buckets = set()
-            for r in series_rows:
-                b = r["bucket"]
-                seen_buckets.add(b)
-                p = int(r["persons"])
-                h = int(r["helmets"])
-                series.append(
-                    {
-                        "label": b,
-                        "persons": p,
-                        "helmets": h,
-                        "no_helmets": int(r["no_helmets"]),
-                        "violations": vio_map.get(b, 0),
-                        "compliance_pct": round((h / p) * 100.0, 1) if p > 0 else 0.0,
-                    }
-                )
-            for b, vcount in sorted(vio_map.items()):
-                if b not in seen_buckets:
-                    series.append(
-                        {
-                            "label": b,
-                            "persons": vcount,
-                            "helmets": 0,
-                            "no_helmets": vcount,
-                            "violations": vcount,
-                            "compliance_pct": 0.0,
-                        }
-                    )
-            series.sort(key=lambda item: item["label"])
+    buckets: Dict[str, Dict[str, int]] = {}
+    for e in events:
+        b = _bucket_label(_parse_iso_dt(str(e["recorded_at"])), period)
+        entry = buckets.setdefault(b, {"persons": 0, "helmets": 0, "no_helmets": 0, "violations": 0})
+        entry["persons"] += int(e.get("persons_count") or 0)
+        entry["helmets"] += int(e.get("helmet_count") or 0)
+        entry["no_helmets"] += int(e.get("no_helmet_count") or 0)
 
-            camera_rows = conn.execute(
-                """
-                SELECT
-                    camera_name,
-                    COUNT(*) AS violations,
-                    AVG(confidence) AS avg_confidence
-                FROM violations
-                WHERE detected_at >= ?
-                GROUP BY camera_name
-                ORDER BY violations DESC
-                """,
-                (since,),
-            ).fetchall()
+    cam_agg: Dict[str, Dict[str, Any]] = {}
+    for v in violations:
+        b = _bucket_label(_parse_iso_dt(str(v["detected_at"])), period)
+        entry = buckets.setdefault(b, {"persons": 0, "helmets": 0, "no_helmets": 0, "violations": 0})
+        entry["violations"] += 1
+        if entry["persons"] == 0:
+            entry["persons"] += 1
+            entry["no_helmets"] += 1
 
-            violation_rows = conn.execute(
-                "SELECT * FROM violations WHERE detected_at >= ? ORDER BY detected_at DESC LIMIT 200",
-                (since,),
-            ).fetchall()
+        cname = str(v["camera_name"])
+        ce = cam_agg.setdefault(cname, {"count": 0, "conf_sum": 0.0})
+        ce["count"] += 1
+        ce["conf_sum"] += float(v.get("confidence") or 0.0)
 
-            return {
-                "period": period,
-                "since": since,
-                "totals": {
-                    "total_persons_detected": total_persons,
-                    "helmet_detected": helmet_detected,
-                    "no_helmet_detected": no_helmet_detected,
-                    "total_violations": total_violations,
-                    "safety_compliance_percentage": compliance_pct,
-                },
-                "series": series,
-                "by_camera": [
-                    {
-                        "camera_name": r["camera_name"],
-                        "violations": int(r["violations"]),
-                        "avg_confidence": round(float(r["avg_confidence"]) * 100.0, 1),
-                    }
-                    for r in camera_rows
-                ],
-                "violations": [dict(r) for r in violation_rows],
+    series = []
+    for label in sorted(buckets.keys()):
+        bdata = buckets[label]
+        p = bdata["persons"]
+        h = bdata["helmets"]
+        series.append(
+            {
+                "label": label,
+                "persons": p,
+                "helmets": h,
+                "no_helmets": bdata["no_helmets"],
+                "violations": bdata["violations"],
+                "compliance_pct": round((h / p) * 100.0, 1) if p > 0 else 0.0,
             }
-        finally:
-            conn.close()
+        )
+
+    by_camera = sorted(
+        [
+            {
+                "camera_name": cname,
+                "violations": info["count"],
+                "avg_confidence": round((info["conf_sum"] / info["count"]) * 100.0, 1),
+            }
+            for cname, info in cam_agg.items()
+        ],
+        key=lambda item: item["violations"],
+        reverse=True,
+    )
+
+    return {
+        "period": period,
+        "since": since,
+        "totals": {
+            "total_persons_detected": total_persons,
+            "helmet_detected": helmet_detected,
+            "no_helmet_detected": no_helmet_detected,
+            "total_violations": total_violations,
+            "safety_compliance_percentage": compliance_pct,
+        },
+        "series": series,
+        "by_camera": by_camera,
+        "violations": [_normalize_violation(v) for v in violations],
+    }
 
 
-
-# ---- Recordings Helpers ----
+# ---- Recordings Helpers (Metadata in Supabase Postgres, clip files in local RECORDINGS_DIR) ----
 
 def create_recording_record(
     camera_id: str,
@@ -723,76 +798,60 @@ def create_recording_record(
     helmets_detected: int,
     violations_count: int,
     video_file: str,
+    *,
+    access_token: str,
+    user_id: str,
 ) -> Dict[str, Any]:
     rec_id = f"rec_{uuid.uuid4().hex[:12]}"
-    now = utc_now_iso()
-    with _db_lock:
-        conn = get_connection()
-        try:
-            conn.execute(
-                """
-                INSERT INTO recordings (
-                    id, camera_id, camera_name, zone, duration_seconds,
-                    persons_detected, helmets_detected, violations_count, video_file, recorded_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    rec_id,
-                    camera_id,
-                    camera_name,
-                    zone,
-                    int(duration_seconds),
-                    int(persons_detected),
-                    int(helmets_detected),
-                    int(violations_count),
-                    video_file,
-                    now,
-                ),
-            )
-            conn.commit()
-            row = conn.execute("SELECT * FROM recordings WHERE id = ?", (rec_id,)).fetchone()
-            return dict(row)
-        finally:
-            conn.close()
+    rows = rest_insert(
+        "recordings",
+        jwt=access_token,
+        payload={
+            "id": rec_id,
+            "user_id": user_id,
+            "camera_id": camera_id,
+            "camera_name": camera_name,
+            "zone": zone,
+            "duration_seconds": int(duration_seconds),
+            "persons_detected": int(persons_detected),
+            "helmets_detected": int(helmets_detected),
+            "violations_count": int(violations_count),
+            "video_file": video_file,
+            "recorded_at": utc_now_iso(),
+        },
+    )
+    return rows[0]
 
 
-def list_recordings(limit: int = 50) -> List[Dict[str, Any]]:
-    with _db_lock:
-        conn = get_connection()
-        try:
-            rows = conn.execute(
-                "SELECT * FROM recordings ORDER BY recorded_at DESC LIMIT ?",
-                (max(1, min(limit, 200)),),
-            ).fetchall()
-            return [dict(r) for r in rows]
-        finally:
-            conn.close()
+def list_recordings(limit: int = 50, access_token: Optional[str] = None) -> List[Dict[str, Any]]:
+    if not access_token:
+        return []
+    return rest_select(
+        "recordings",
+        jwt=access_token,
+        params={
+            "select": "*",
+            "order": "recorded_at.desc",
+            "limit": str(max(1, min(limit, 200))),
+        },
+    )
 
 
-def get_recording(recording_id: str) -> Optional[Dict[str, Any]]:
-    with _db_lock:
-        conn = get_connection()
-        try:
-            row = conn.execute("SELECT * FROM recordings WHERE id = ?", (recording_id,)).fetchone()
-            return dict(row) if row else None
-        finally:
-            conn.close()
+def get_recording(recording_id: str, access_token: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    if not access_token or not recording_id:
+        return None
+    rows = rest_select(
+        "recordings",
+        jwt=access_token,
+        params={"id": f"eq.{recording_id}", "select": "*", "limit": "1"},
+    )
+    return rows[0] if rows else None
 
 
-def delete_recording(recording_id: str) -> Optional[str]:
-    with _db_lock:
-        conn = get_connection()
-        try:
-            row = conn.execute(
-                "SELECT video_file FROM recordings WHERE id = ?",
-                (recording_id,),
-            ).fetchone()
-            if not row:
-                return None
-            filename = row["video_file"]
-            conn.execute("DELETE FROM recordings WHERE id = ?", (recording_id,))
-            conn.commit()
-            return filename
-        finally:
-            conn.close()
+def delete_recording(recording_id: str, access_token: Optional[str] = None) -> Optional[str]:
+    if not access_token or not recording_id:
+        return None
+    deleted = rest_delete("recordings", jwt=access_token, filters={"id": f"eq.{recording_id}"})
+    if not deleted:
+        return None
+    return str(deleted[0].get("video_file") or "")

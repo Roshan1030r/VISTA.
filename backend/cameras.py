@@ -3,7 +3,6 @@ import time
 from typing import Dict, Optional, Tuple
 
 import cv2
-import numpy as np
 
 from .database import get_camera, update_camera
 from .vision import detection_engine
@@ -19,14 +18,25 @@ def _parse_opencv_source(source_type: str, source_uri: str):
 
 
 class OpenCVCameraWorker:
-    """Background OpenCV capture & optional YOLO inference worker for USB/IP cameras."""
+    """Background OpenCV capture & YOLO inference worker for USB/IP cameras."""
 
-    def __init__(self, camera_id: str, source_type: str, source_uri: str, camera_name: str, zone: str):
+    def __init__(
+        self,
+        camera_id: str,
+        source_type: str,
+        source_uri: str,
+        camera_name: str,
+        zone: str,
+        user_id: Optional[str] = None,
+        access_token: Optional[str] = None,
+    ):
         self.camera_id = camera_id
         self.source_type = source_type
         self.source_uri = source_uri
         self.camera_name = camera_name
         self.zone = zone
+        self.user_id = user_id
+        self.access_token = access_token
         self.detecting = False
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
@@ -89,13 +99,18 @@ class OpenCVCameraWorker:
             if not ok or frame is None:
                 consecutive_failures += 1
                 if consecutive_failures >= 25:
-                    update_camera(
-                        self.camera_id,
-                        {
-                            "status": "error",
-                            "last_error": "Camera stream disconnected or stopped sending frames.",
-                        },
-                    )
+                    if self.access_token:
+                        try:
+                            update_camera(
+                                self.camera_id,
+                                {
+                                    "status": "error",
+                                    "last_error": "Camera stream disconnected or stopped sending frames.",
+                                },
+                                access_token=self.access_token,
+                            )
+                        except Exception:
+                            pass
                     break
                 time.sleep(0.1)
                 continue
@@ -103,12 +118,17 @@ class OpenCVCameraWorker:
             consecutive_failures = 0
             output_frame = frame
 
-            if self.detecting and detection_engine.get_model_status()["ready"]:
+            model_ready = detection_engine.get_model_status(
+                access_token=self.access_token, user_id=self.user_id
+            )["ready"]
+            if self.detecting and model_ready:
                 res = detection_engine.process_frame(
                     frame,
                     camera_id=self.camera_id,
                     camera_name=self.camera_name,
                     zone=self.zone,
+                    user_id=self.user_id,
+                    access_token=self.access_token,
                 )
                 if res.get("detections"):
                     output_frame = detection_engine.annotate_frame(frame, res["detections"])
@@ -155,46 +175,85 @@ class CameraStreamManager:
         self._lock = threading.Lock()
         self._workers: Dict[str, OpenCVCameraWorker] = {}
 
-    def connect_camera(self, camera_id: str) -> Tuple[bool, str]:
-        cam = get_camera(camera_id)
+    def connect_camera(
+        self,
+        camera_id: str,
+        *,
+        access_token: str,
+        user_id: str,
+    ) -> Tuple[bool, str]:
+        cam = get_camera(camera_id, access_token=access_token)
         if not cam:
             return False, "Camera not found."
 
         if cam["source_type"] == "browser_webcam":
-            update_camera(camera_id, {"status": "connected", "last_error": ""})
+            update_camera(
+                camera_id,
+                {"status": "connected", "last_error": ""},
+                access_token=access_token,
+            )
             return True, "Browser webcam marked connected."
 
-        self.disconnect_camera(camera_id)
+        self.disconnect_camera(camera_id, access_token=access_token)
         worker = OpenCVCameraWorker(
             camera_id=cam["id"],
             source_type=cam["source_type"],
             source_uri=cam["source_uri"],
             camera_name=cam["name"],
             zone=cam["zone"],
+            user_id=user_id,
+            access_token=access_token,
         )
         ok, msg = worker.connect()
         if not ok:
-            update_camera(camera_id, {"status": "error", "last_error": msg})
+            update_camera(
+                camera_id,
+                {"status": "error", "last_error": msg},
+                access_token=access_token,
+            )
             return False, msg
 
         with self._lock:
             self._workers[camera_id] = worker
-        update_camera(camera_id, {"status": "connected", "last_error": ""})
+        update_camera(
+            camera_id,
+            {"status": "connected", "last_error": ""},
+            access_token=access_token,
+        )
         return True, msg
 
-    def disconnect_camera(self, camera_id: str) -> None:
+    def disconnect_camera(
+        self,
+        camera_id: str,
+        access_token: Optional[str] = None,
+    ) -> None:
         with self._lock:
             worker = self._workers.pop(camera_id, None)
+        token_to_use = access_token or (worker.access_token if worker else None)
         if worker:
             worker.stop()
-        if get_camera(camera_id):
-            update_camera(camera_id, {"status": "disconnected", "last_error": ""})
+        if token_to_use and get_camera(camera_id, access_token=token_to_use):
+            update_camera(
+                camera_id,
+                {"status": "disconnected", "last_error": ""},
+                access_token=token_to_use,
+            )
 
-    def set_detection(self, camera_id: str, enabled: bool) -> bool:
+    def set_detection(
+        self,
+        camera_id: str,
+        enabled: bool,
+        access_token: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> bool:
         with self._lock:
             worker = self._workers.get(camera_id)
             if not worker:
                 return False
+            if access_token:
+                worker.access_token = access_token
+            if user_id:
+                worker.user_id = user_id
             worker.detecting = enabled
             return True
 
@@ -204,9 +263,10 @@ class CameraStreamManager:
 
     def stop_all(self) -> None:
         with self._lock:
-            ids = list(self._workers.keys())
-        for cid in ids:
-            self.disconnect_camera(cid)
+            workers = list(self._workers.values())
+            self._workers.clear()
+        for worker in workers:
+            worker.stop()
 
 
 camera_manager = CameraStreamManager()

@@ -821,6 +821,72 @@
   gap: 8px;
 }
 
+.captured-photos-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.photo-card {
+  border-radius: 12px;
+  overflow: hidden;
+  background: rgba(9, 17, 34, 0.8);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+}
+
+.photo-card__img-btn {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: none;
+  background: #050a14;
+  cursor: pointer;
+}
+
+.photo-card__img {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+  display: block;
+}
+
+.photo-card__body {
+  padding: 12px 14px;
+}
+
+.photo-card__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.88rem;
+  color: #ffffff;
+}
+
+.photo-badge-chip {
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 99px;
+  background: rgba(40, 120, 240, 0.2);
+  color: #7dd3fc;
+}
+
+.photo-card__meta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+  margin: 7px 0 10px;
+}
+
+.photo-card__actions {
+  display: flex;
+  gap: 8px;
+}
+
 .model-setup-card {
   padding: 18px 20px;
   border-color: rgba(245, 158, 11, 0.38);
@@ -1585,7 +1651,8 @@
   .analytics-charts-grid,
   .settings-grid,
   .recent-violations-grid,
-  .recordings-grid {
+  .recordings-grid,
+  .captured-photos-grid {
     grid-template-columns: 1fr;
   }
 

@@ -17,6 +17,9 @@ import {
   Download,
   Trash2,
   Film,
+  Camera,
+  Image as ImageIcon,
+  X,
 } from 'lucide-react';
 import {
   connectCamera,
@@ -32,6 +35,10 @@ import {
   uploadRecording,
   getRecordingVideoUrl,
   deleteRecording,
+  listPhotos,
+  capturePhoto,
+  getPhotoImageUrl,
+  deletePhoto,
   formatDateTime,
 } from '../../services/dashboardApi';
 
@@ -70,6 +77,9 @@ export default function LiveDetectionView({
   const [recordSecondsLeft, setRecordSecondsLeft] = useState(RECORD_DURATION_SECONDS);
   const [recordingMsg, setRecordingMsg] = useState('');
   const [uploadingRec, setUploadingRec] = useState(false);
+  const [capturingPhoto, setCapturingPhoto] = useState(false);
+  const [photoMsg, setPhotoMsg] = useState('');
+  const [inspectedPhoto, setInspectedPhoto] = useState(null);
 
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [streamNonce, setStreamNonce] = useState(Date.now());
@@ -85,12 +95,14 @@ export default function LiveDetectionView({
   });
   const [sessionViolations, setSessionViolations] = useState([]);
   const [recordings, setRecordings] = useState([]);
+  const [photos, setPhotos] = useState([]);
 
   const stageRef = useRef(null);
   const videoRef = useRef(null);
   const mjpegImgRef = useRef(null);
   const overlayCanvasRef = useRef(null);
   const captureCanvasRef = useRef(null);
+  const snapshotCanvasRef = useRef(null);
   const recordCanvasRef = useRef(null);
   const mediaStreamRef = useRef(null);
   const mediaRecorderRef = useRef(null);
@@ -125,6 +137,15 @@ export default function LiveDetectionView({
     try {
       const res = await listRecordings();
       setRecordings(res.recordings || []);
+    } catch {
+      // ignore transient error
+    }
+  }, []);
+
+  const fetchPhotos = useCallback(async () => {
+    try {
+      const res = await listPhotos();
+      setPhotos(res.photos || []);
     } catch {
       // ignore transient error
     }
@@ -299,6 +320,7 @@ export default function LiveDetectionView({
   useEffect(() => {
     refreshBrowserDevices();
     fetchRecordings();
+    fetchPhotos();
     return () => {
       detectingRef.current = false;
       recordingRef.current = false;
@@ -313,7 +335,7 @@ export default function LiveDetectionView({
         mediaStreamRef.current.getTracks().forEach((t) => t.stop());
       }
     };
-  }, [refreshBrowserDevices, fetchRecordings]);
+  }, [refreshBrowserDevices, fetchRecordings, fetchPhotos]);
 
   useEffect(() => {
     if (cameras.length > 0 && !cameras.some((c) => c.id === selectedCamId)) {
@@ -813,6 +835,80 @@ export default function LiveDetectionView({
     }
   };
 
+  const handleCapturePhoto = async () => {
+    setPhotoMsg('');
+    setCamError('');
+
+    if (camStatus !== 'connected') {
+      const ok = await handleConnect();
+      if (!ok) return;
+      if (isBrowserCam && videoRef.current && videoRef.current.readyState < 2) {
+        await new Promise((resolve) => setTimeout(resolve, 450));
+      }
+    }
+
+    const media = isBrowserCam ? videoRef.current : mjpegImgRef.current;
+    const ready = isBrowserCam
+      ? Boolean(media && media.readyState >= 2)
+      : Boolean(media && media.complete && media.naturalWidth > 0);
+    if (!ready) {
+      setCamError('Camera frame is not ready yet. Wait a moment and click Capture Photo again.');
+      return;
+    }
+
+    setCapturingPhoto(true);
+    try {
+      const snapCanvas = snapshotCanvasRef.current || document.createElement('canvas');
+      snapshotCanvasRef.current = snapCanvas;
+      const nativeW = (isBrowserCam ? media.videoWidth : media.naturalWidth) || 960;
+      const nativeH = (isBrowserCam ? media.videoHeight : media.naturalHeight) || 540;
+      const scale = nativeW > 960 ? 960 / nativeW : 1;
+      snapCanvas.width = Math.round(nativeW * scale);
+      snapCanvas.height = Math.round(nativeH * scale);
+      const ctx = snapCanvas.getContext('2d');
+      ctx.drawImage(media, 0, 0, snapCanvas.width, snapCanvas.height);
+
+      const dataUrl = snapCanvas.toDataURL('image/jpeg', 0.9);
+      const res = await capturePhoto({
+        camera_id: selectedCamera.id,
+        camera_name: selectedCamera.name,
+        zone: selectedCamera.zone || 'Workspace',
+        image_base64: dataUrl,
+      });
+
+      await fetchPhotos();
+      if (res?.detection) {
+        drawDetectionsOnCanvas(res.detection.detections || []);
+        setTelemetry({
+          persons: res.detection.persons || 0,
+          helmets: res.detection.helmets || 0,
+          no_helmets: res.detection.no_helmets || 0,
+          inference_ms: res.detection.inference_ms || 0,
+          detections: res.detection.detections || [],
+        });
+      }
+      setPhotoMsg(
+        `Photo saved to Supabase Storage (${res?.detection?.persons ?? 0} person(s) detected).`
+      );
+    } catch (err) {
+      setCamError(err.message || 'Failed to capture and upload photo to Supabase Storage.');
+    } finally {
+      setCapturingPhoto(false);
+    }
+  };
+
+  const handleDeletePhoto = async (id) => {
+    try {
+      await deletePhoto(id);
+      if (inspectedPhoto?.id === id) {
+        setInspectedPhoto(null);
+      }
+      await fetchPhotos();
+    } catch (err) {
+      setCamError(err.message || 'Unable to delete photo.');
+    }
+  };
+
   return (
     <div className="dash-section">
       {/* Camera Control Bar */}
@@ -945,6 +1041,17 @@ export default function LiveDetectionView({
           <button
             type="button"
             className="btn btn-glass dash-btn-sm"
+            onClick={handleCapturePhoto}
+            disabled={capturingPhoto}
+            title="Capture an annotated photo and store it in Supabase Storage"
+          >
+            <Camera size={15} />
+            {capturingPhoto ? 'Saving Photo...' : 'Capture Photo'}
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-glass dash-btn-sm"
             onClick={handleSwitchCamera}
             title="Switch between available cameras"
           >
@@ -1013,6 +1120,15 @@ export default function LiveDetectionView({
           <div className="dash-banner__left">
             <Film size={18} />
             <span>{recordingMsg}</span>
+          </div>
+        </div>
+      )}
+
+      {photoMsg && (
+        <div className="dash-banner dash-banner--ok">
+          <div className="dash-banner__left">
+            <Camera size={18} />
+            <span>{photoMsg}</span>
           </div>
         </div>
       )}
@@ -1244,6 +1360,159 @@ export default function LiveDetectionView({
           </div>
         )}
       </div>
+
+      {/* Captured Photos Archive (Supabase Storage) */}
+      <div className="dash-card dash-panel">
+        <div className="dash-panel__head">
+          <div>
+            <h3 className="dash-panel__title">Captured Photos (Supabase Storage)</h3>
+            <p className="dash-panel__sub">
+              Snapshots stored securely in Supabase Storage with AI detection overlays and metadata
+            </p>
+          </div>
+        </div>
+
+        {photos.length === 0 ? (
+          <div className="dash-empty-box">
+            <ImageIcon size={30} color="#60a5fa" />
+            <h4>No Captured Photos Yet</h4>
+            <p>
+              Click <strong>Capture Photo</strong> above to save an annotated snapshot directly to
+              Supabase Storage.
+            </p>
+          </div>
+        ) : (
+          <div className="captured-photos-grid">
+            {photos.map((photo) => (
+              <div key={photo.id} className="photo-card">
+                <button
+                  type="button"
+                  className="photo-card__img-btn"
+                  onClick={() => setInspectedPhoto(photo)}
+                  title="Inspect photo"
+                >
+                  <img
+                    src={getPhotoImageUrl(photo.id)}
+                    alt={`Captured photo from ${photo.camera_name}`}
+                    className="photo-card__img"
+                    loading="lazy"
+                  />
+                </button>
+                <div className="photo-card__body">
+                  <div className="photo-card__top">
+                    <strong>{photo.camera_name}</strong>
+                    <span className="photo-badge-chip">{photo.persons_detected} detected</span>
+                  </div>
+                  <div className="photo-card__meta">
+                    <span>{formatDateTime(photo.captured_at)}</span>
+                    <span>
+                      Helmets: {photo.helmets_detected} • No Helmet: {photo.no_helmets_detected}
+                    </span>
+                  </div>
+                  <div className="photo-card__actions">
+                    <button
+                      type="button"
+                      className="btn btn-glass dash-btn-xs"
+                      onClick={() => setInspectedPhoto(photo)}
+                    >
+                      <Eye size={13} />
+                      View
+                    </button>
+                    <a
+                      href={getPhotoImageUrl(photo.id, true)}
+                      className="btn btn-glass dash-btn-xs"
+                      download
+                    >
+                      <Download size={13} />
+                      Download
+                    </a>
+                    <button
+                      type="button"
+                      className="btn btn-danger-outline dash-btn-xs"
+                      onClick={() => handleDeletePhoto(photo.id)}
+                    >
+                      <Trash2 size={13} />
+                      Delete
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {inspectedPhoto && (
+        <div
+          className="dash-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setInspectedPhoto(null)}
+        >
+          <div className="dash-modal dash-modal--wide" onClick={(e) => e.stopPropagation()}>
+            <div className="dash-modal__head">
+              <div>
+                <h3>Captured Detection Photo</h3>
+                <p>
+                  {inspectedPhoto.camera_name} ({inspectedPhoto.zone}) •{' '}
+                  {formatDateTime(inspectedPhoto.captured_at)}
+                </p>
+              </div>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setInspectedPhoto(null)}
+                aria-label="Close photo preview"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="evidence-modal-img-wrap">
+              <img
+                src={getPhotoImageUrl(inspectedPhoto.id)}
+                alt={`Captured photo ${inspectedPhoto.id}`}
+                className="evidence-modal-img"
+              />
+            </div>
+
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 12,
+                flexWrap: 'wrap',
+                marginTop: 14,
+              }}
+            >
+              <span style={{ fontSize: '0.86rem', color: 'var(--text-secondary)' }}>
+                Persons: <strong>{inspectedPhoto.persons_detected}</strong> • Helmets:{' '}
+                <strong>{inspectedPhoto.helmets_detected}</strong> • No Helmet:{' '}
+                <strong>{inspectedPhoto.no_helmets_detected}</strong>
+              </span>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <a
+                  href={getPhotoImageUrl(inspectedPhoto.id, true)}
+                  className="btn btn-primary dash-btn-sm"
+                  download
+                >
+                  <Download size={15} />
+                  Download JPG
+                </a>
+                <button
+                  type="button"
+                  className="btn btn-danger dash-btn-sm"
+                  onClick={() => handleDeletePhoto(inspectedPhoto.id)}
+                >
+                  <Trash2 size={15} />
+                  Delete Photo
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

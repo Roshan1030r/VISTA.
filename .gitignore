@@ -1,6 +1,9 @@
 # Dependencies & build output
 node_modules/
 dist/
+.env
+.env.*
+!.env.example
 *.local
 *.log
 
@@ -12,7 +15,7 @@ __pycache__/
 venv/
 .pytest_cache/
 
-# Local runtime auth, SQLite DB, captured media & model binaries
+# Local runtime media, SQLite caches & model binaries
 backend/data/
 backend/models/*.pt
 

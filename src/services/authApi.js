@@ -87,7 +87,23 @@ export async function signupUser({
     }),
   });
   const data = await parseResponse(response);
-  return data.user;
+  return {
+    user: data.user,
+    confirmationRequired: Boolean(data.confirmation_required),
+    message: data.message || 'Account created successfully.',
+  };
+}
+
+export async function resendConfirmationEmail(email) {
+  const response = await fetch(`${API_BASE}/resend`, {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      email: email.trim().toLowerCase(),
+    }),
+  });
+  return parseResponse(response);
 }
 
 export async function logoutUser() {
