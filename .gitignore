@@ -1,28 +1,21 @@
 # Dependencies & build output
 node_modules/
 dist/
-.vite/
+*.local
+*.log
 
-# Python caches & virtual environments
+# Python caches
 __pycache__/
 *.py[cod]
+*$py.class
 .venv/
 venv/
+.pytest_cache/
 
-# Local runtime secrets, auth storage, database, evidence, and recordings
-backend/data/.secret_key
-backend/data/users.json
-backend/data/revoked_tokens.json
-backend/data/vista.db
-backend/data/vista.db-*
-backend/data/evidence/
-backend/data/recordings/
-backend/data/ultralytics/
-
-# Trained model weights (optional local binaries)
+# Local runtime auth, SQLite DB, captured media & model binaries
+backend/data/
 backend/models/*.pt
 
-# Local environment overrides
-.env
-.env.*
-!.env.example
+# OS & editor files
+.DS_Store
+Thumbs.db

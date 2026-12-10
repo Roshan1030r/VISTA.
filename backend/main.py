@@ -2,7 +2,6 @@ import asyncio
 import base64
 import json
 import logging
-import os
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -109,12 +108,6 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-_extra_origins = [
-    origin.strip()
-    for origin in os.environ.get("VISTA_FRONTEND_ORIGINS", "").split(",")
-    if origin.strip()
-]
-
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -122,11 +115,7 @@ app.add_middleware(
         "http://127.0.0.1:3000",
         "http://localhost:4173",
         "http://127.0.0.1:4173",
-        "https://roshan1030r.github.io",
-        "https://vista-a8mqfq16b-vista-d0fd.vercel.app",
-        *_extra_origins,
     ],
-    allow_origin_regex=r"^https://vista(?:-[a-z0-9-]+)?-vista-d0fd\.vercel\.app$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -134,14 +123,12 @@ app.add_middleware(
 
 
 def _attach_session_cookie(response: Response, token: str, remember_me: bool) -> None:
-    cookie_secure = os.environ.get("VISTA_COOKIE_SECURE", "false").lower() == "true"
-    cookie_samesite = os.environ.get("VISTA_COOKIE_SAMESITE", "none" if cookie_secure else "lax")
     cookie_kwargs = {
         "key": SESSION_COOKIE_NAME,
         "value": token,
         "httponly": True,
-        "samesite": cookie_samesite,
-        "secure": cookie_secure,
+        "samesite": "lax",
+        "secure": False,
         "path": "/",
     }
     if remember_me:
@@ -239,14 +226,7 @@ def logout(
 ):
     token = extract_token(vista_session=vista_session, authorization=authorization)
     revoke_session_token(token)
-    cookie_secure = os.environ.get("VISTA_COOKIE_SECURE", "false").lower() == "true"
-    cookie_samesite = os.environ.get("VISTA_COOKIE_SAMESITE", "none" if cookie_secure else "lax")
-    response.delete_cookie(
-        key=SESSION_COOKIE_NAME,
-        path="/",
-        samesite=cookie_samesite,
-        secure=cookie_secure,
-    )
+    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/", samesite="lax")
     return {"message": "Logged out successfully."}
 
 
@@ -670,7 +650,7 @@ async def upload_recording(
     camera_id: str = Form("cam_browser_default"),
     camera_name: str = Form("Primary Webcam"),
     zone: str = Form("Local Workstation"),
-    duration_seconds: int = Form(30),
+    duration_seconds: int = Form(60),
     persons_detected: int = Form(0),
     helmets_detected: int = Form(0),
     violations_count: int = Form(0),

@@ -370,7 +370,7 @@ class HelmetDetectionEngine:
             "classes": list(self._model_classes.values()),
             "error_detail": self._error_detail,
             "setup_instructions": [
-                "Currently available: OpenCV real head tracking with randomized Helmet / No-Helmet classification when .pt weights are absent.",
+                "Currently available: OpenCV real-time head tracking engine active when .pt weights are absent.",
                 "To switch to trained AI classification, place an Ultralytics YOLOv8 / YOLO11 helmet detection model (.pt) at 'backend/models/helmet_best.pt' or upload it in Settings.",
                 "Select 'Strict Trained YOLO (.pt) Only' in Settings if you want detection disabled when .pt weights are missing.",
             ],

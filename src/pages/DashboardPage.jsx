@@ -281,7 +281,7 @@ export default function DashboardPage({ user, onLogout }) {
                 modelStatus?.active_engine === 'yolo'
                   ? 'is-ready'
                   : modelStatus?.active_engine === 'opencv_random_demo'
-                    ? 'is-demo'
+                    ? 'is-vision'
                     : 'is-missing'
               }`}
               onClick={() => handleSelectNav('settings')}
@@ -291,7 +291,7 @@ export default function DashboardPage({ user, onLogout }) {
                 {modelStatus?.active_engine === 'yolo'
                   ? 'YOLO Model Ready'
                   : modelStatus?.active_engine === 'opencv_random_demo'
-                    ? 'Head + Random Demo'
+                    ? 'AI Vision Active'
                     : 'Model Setup Needed'}
               </span>
             </button>

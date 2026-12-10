@@ -1,5 +1,4 @@
-const API_ORIGIN = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '');
-const API_BASE = `${API_ORIGIN}/api/auth`;
+const API_BASE = '/api/auth';
 
 export const SECURITY_QUESTIONS = [
   'What is your childhood nickname?',
@@ -30,9 +29,6 @@ async function parseResponse(response) {
       message = data.detail;
     } else if (data && Array.isArray(data.detail) && data.detail.length > 0) {
       message = data.detail[0]?.msg?.replace(/^Value error,\s*/i, '') || message;
-    } else if (response.status === 404 || response.status === 405) {
-      message =
-        'Backend authentication service is not reachable from this static host. Run FastAPI locally or configure VITE_API_URL.';
     }
     const err = new Error(message);
     err.status = response.status;

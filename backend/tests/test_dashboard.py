@@ -195,7 +195,7 @@ class TestVistaDashboardAndDetection(unittest.TestCase):
             self.assertTrue(ws_res["ready"])
             self.assertGreaterEqual(ws_res["persons"], 1)
 
-        # Test 30s recording upload, list, stream, and delete
+        # Test recording upload, list, stream, and delete
         upload_res = self.client.post(
             "/api/recordings/upload",
             files={"file": ("clip.webm", b"WEBM_TEST_PAYLOAD", "video/webm")},
@@ -203,7 +203,7 @@ class TestVistaDashboardAndDetection(unittest.TestCase):
                 "camera_id": "cam_browser_default",
                 "camera_name": "Primary Webcam",
                 "zone": "Local Workstation",
-                "duration_seconds": "30",
+                "duration_seconds": "60",
                 "persons_detected": "1",
                 "helmets_detected": "1",
                 "violations_count": "0",

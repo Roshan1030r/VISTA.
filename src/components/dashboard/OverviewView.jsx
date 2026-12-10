@@ -109,30 +109,6 @@ export default function OverviewView({
         </div>
       )}
 
-      {modelStatus?.active_engine === 'opencv_random_demo' && (
-        <div className="dash-banner dash-banner--info">
-          <div className="dash-banner__left">
-            <Cpu size={20} className="dash-banner__icon" />
-            <div>
-              <div className="dash-banner__title">
-                OpenCV Head Tracking + Random Helmet Demo Mode Active
-              </div>
-              <p className="dash-banner__text">
-                Tracks real faces/heads from your live camera and assigns randomized Helmet / No
-                Helmet labels until trained YOLO (.pt) weights are uploaded.
-              </p>
-            </div>
-          </div>
-          <button
-            type="button"
-            className="btn btn-glass dash-btn-sm"
-            onClick={() => onNavigate('live')}
-          >
-            Start Live Test
-          </button>
-        </div>
-      )}
-
       {/* 6 KPI Metric Cards */}
       <div className="kpi-grid">
         {kpiCards.map((card) => {

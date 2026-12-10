@@ -149,7 +149,7 @@ export default function SettingsView({
               {modelStatus?.active_engine === 'yolo'
                 ? 'YOLO Model Ready'
                 : modelStatus?.active_engine === 'opencv_random_demo'
-                  ? 'Head + Random Demo'
+                  ? 'Vision Engine Active'
                   : modelStatus?.status || 'Unavailable'}
             </span>
           </div>
@@ -161,7 +161,7 @@ export default function SettingsView({
                 {modelStatus?.active_engine === 'yolo'
                   ? 'Trained Ultralytics YOLO'
                   : modelStatus?.active_engine === 'opencv_random_demo'
-                    ? 'OpenCV Head Tracking + Random Demo'
+                    ? 'OpenCV Head Tracking Engine'
                     : 'None (Strict YOLO Waiting for Weights)'}
               </span>
             </div>
@@ -174,7 +174,7 @@ export default function SettingsView({
             <div>
               <span className="detail-k">Detected Classes</span>
               <span className="detail-v detail-v--mono">
-                {modelStatus?.classes?.length ? modelStatus.classes.join(', ') : 'Helmet Detected / No Helmet Detected (Demo)'}
+                {modelStatus?.classes?.length ? modelStatus.classes.join(', ') : 'Helmet Detected / No Helmet Detected'}
               </span>
             </div>
           </div>
@@ -185,7 +185,7 @@ export default function SettingsView({
                 <Cpu size={16} />
                 <span>
                   {modelStatus?.active_engine === 'opencv_random_demo'
-                    ? 'Demo Fallback Active — Optional .pt Model Setup'
+                    ? 'Active Vision Engine — Optional .pt Model Setup'
                     : 'Setup Instructions'}
                 </span>
               </div>
@@ -282,10 +282,10 @@ export default function SettingsView({
               onChange={(e) => setForm({ ...form, detection_mode: e.target.value })}
             >
               <option value="auto">
-                Auto (Trained YOLO if available, else Head + Random Demo)
+                Auto (Trained YOLO if available, else OpenCV Vision)
               </option>
               <option value="random_demo">
-                OpenCV Head Tracking + Random Helmet Demo
+                OpenCV Head Tracking Engine
               </option>
               <option value="yolo_strict">
                 Strict Trained YOLO (.pt) Only

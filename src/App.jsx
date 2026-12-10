@@ -5,21 +5,9 @@ import AuthPage from './pages/AuthPage';
 import DashboardPage from './pages/DashboardPage';
 import { fetchCurrentUser, logoutUser } from './services/authApi';
 
-const BASE_PREFIX = (import.meta.env.BASE_URL || '/').replace(/\/+$/, '');
-
 function normalizePath(pathname) {
-  let raw = pathname || '/';
-  if (BASE_PREFIX && raw.toLowerCase().startsWith(BASE_PREFIX.toLowerCase())) {
-    raw = raw.slice(BASE_PREFIX.length) || '/';
-  }
-  const clean = raw.replace(/\/+$/, '') || '/';
+  const clean = (pathname || '/').replace(/\/+$/, '') || '/';
   return clean.toLowerCase();
-}
-
-function withBasePath(routePath) {
-  const clean = routePath === '/' ? '/' : `/${routePath.replace(/^\/+/, '')}`;
-  if (!BASE_PREFIX) return clean;
-  return clean === '/' ? `${BASE_PREFIX}/` : `${BASE_PREFIX}${clean}`;
 }
 
 export default function App() {
@@ -28,14 +16,13 @@ export default function App() {
   const [authChecked, setAuthChecked] = useState(false);
 
   const navigate = useCallback((nextPath, { replace = false } = {}) => {
-    const targetRoute = normalizePath(nextPath);
-    const browserUrl = withBasePath(targetRoute);
+    const target = normalizePath(nextPath);
     if (replace) {
-      window.history.replaceState({}, '', browserUrl);
-    } else if (normalizePath(window.location.pathname) !== targetRoute) {
-      window.history.pushState({}, '', browserUrl);
+      window.history.replaceState({}, '', target);
+    } else if (normalizePath(window.location.pathname) !== target) {
+      window.history.pushState({}, '', target);
     }
-    setPath(targetRoute);
+    setPath(target);
     window.scrollTo({ top: 0, behavior: 'auto' });
   }, []);
 

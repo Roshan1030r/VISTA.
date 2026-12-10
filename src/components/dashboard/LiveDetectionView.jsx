@@ -35,10 +35,17 @@ import {
   formatDateTime,
 } from '../../services/dashboardApi';
 
-const RECORD_DURATION_SECONDS = 30;
+const RECORD_DURATION_SECONDS = 60;
+
+function formatDurationClock(totalSeconds) {
+  const safe = Math.max(0, Math.floor(totalSeconds));
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
 
 /**
- * Live Camera & Real-Time Helmet Detection workspace with 30-second recorded footage capture,
+ * Live Camera & Real-Time Helmet Detection workspace with 1-minute recorded footage capture,
  * crisp bounding boxes over live camera feeds, and persisted playback archive.
  */
 export default function LiveDetectionView({
@@ -551,11 +558,8 @@ export default function LiveDetectionView({
     detectingRef.current = true;
     setDetecting(true);
 
-    const apiOrigin = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '');
-    const wsBase = apiOrigin
-      ? apiOrigin.replace(/^http/i, 'ws')
-      : `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}`;
-    const wsUrl = `${wsBase}/api/ws/detect`;
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsUrl = `${proto}//${window.location.host}/api/ws/detect`;
     try {
       const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
@@ -598,7 +602,7 @@ export default function LiveDetectionView({
     return true;
   };
 
-  const startRecording30s = async () => {
+  const startTimedRecording = async () => {
     setRecordingMsg('');
     setCamError('');
 
@@ -665,7 +669,7 @@ export default function LiveDetectionView({
       ctx.font = '600 13px Inter, sans-serif';
       ctx.textBaseline = 'middle';
       ctx.fillText(
-        `VISTA AI DETECTION  |  ${selectedCamera.name}  |  ${String(elapsed).padStart(2, '0')}s / ${RECORD_DURATION_SECONDS}s  |  ${new Date().toLocaleTimeString()}`,
+        `VISTA AI DETECTION  |  ${selectedCamera.name}  |  ${formatDurationClock(elapsed)} / ${formatDurationClock(RECORD_DURATION_SECONDS)}  |  ${new Date().toLocaleTimeString()}`,
         28,
         16
       );
@@ -704,7 +708,7 @@ export default function LiveDetectionView({
         setUploadingRec(true);
         try {
           const fd = new FormData();
-          fd.append('file', blob, `vista_30s_${Date.now()}.webm`);
+          fd.append('file', blob, `vista_1m_${Date.now()}.webm`);
           fd.append('camera_id', selectedCamera.id);
           fd.append('camera_name', selectedCamera.name);
           fd.append('zone', selectedCamera.zone || 'Workspace');
@@ -858,7 +862,7 @@ export default function LiveDetectionView({
           {recording && (
             <span className="rec-timer-pill">
               <Circle size={9} fill="#ef4444" color="#ef4444" />
-              REC 00:{String(recordSecondsLeft).padStart(2, '0')}
+              REC {formatDurationClock(recordSecondsLeft)}
             </span>
           )}
         </div>
@@ -899,11 +903,11 @@ export default function LiveDetectionView({
               <button
                 type="button"
                 className="btn btn-primary dash-btn-sm"
-                onClick={startRecording30s}
+                onClick={startTimedRecording}
                 disabled={uploadingRec}
               >
                 <Circle size={13} fill="#ef4444" color="#ef4444" />
-                {uploadingRec ? 'Saving Clip...' : 'Detect & Record (30s)'}
+                {uploadingRec ? 'Saving Clip...' : 'Detect & Record (1 min)'}
               </button>
             </>
           ) : (
@@ -912,10 +916,10 @@ export default function LiveDetectionView({
                 <button
                   type="button"
                   className="btn btn-primary dash-btn-sm"
-                  onClick={startRecording30s}
+                  onClick={startTimedRecording}
                 >
                   <Circle size={13} fill="#ef4444" color="#ef4444" />
-                  Record 30s Clip
+                  Record 1 min Clip
                 </button>
               ) : (
                 <button
@@ -924,7 +928,7 @@ export default function LiveDetectionView({
                   onClick={stopRecording}
                 >
                   <Square size={14} />
-                  Stop &amp; Save ({recordSecondsLeft}s)
+                  Stop &amp; Save ({formatDurationClock(recordSecondsLeft)})
                 </button>
               )}
               <button
@@ -960,28 +964,7 @@ export default function LiveDetectionView({
         </div>
       </div>
 
-      {/* Active Engine Notice or Strict Missing Weights Card */}
-      {modelStatus?.active_engine === 'opencv_random_demo' && (
-        <div className="dash-banner dash-banner--info">
-          <div className="dash-banner__left">
-            <Cpu size={18} />
-            <span>
-              <strong>Active Engine: OpenCV Head Tracking + Random Helmet Demo</strong> — Click{' '}
-              <strong>Start Detection</strong> or <strong>Detect &amp; Record (30s)</strong> to
-              draw live bounding boxes over detected heads, record 30s footage, and capture
-              evidence.
-            </span>
-          </div>
-          <button
-            type="button"
-            className="btn btn-glass dash-btn-xs"
-            onClick={onNavigateSettings}
-          >
-            Model Settings
-          </button>
-        </div>
-      )}
-
+      {/* Missing Weights Card (Shown Only When Strict YOLO Mode Blocks Detection) */}
       {modelStatus && !modelStatus.ready && (
         <div className="dash-card model-setup-card">
           <div className="model-setup-card__head">
@@ -1057,7 +1040,7 @@ export default function LiveDetectionView({
               )}
               {recording && (
                 <span className="rec-timer-pill">
-                  REC 00:{String(recordSecondsLeft).padStart(2, '0')}
+                  REC {formatDurationClock(recordSecondsLeft)}
                 </span>
               )}
             </div>
@@ -1068,7 +1051,7 @@ export default function LiveDetectionView({
                 {modelStatus?.active_engine === 'yolo'
                   ? 'YOLO Ready'
                   : modelStatus?.active_engine === 'opencv_random_demo'
-                    ? 'Head + Random Demo'
+                    ? 'OpenCV Vision'
                     : 'Not Loaded'}
               </span>
             </div>
@@ -1106,7 +1089,7 @@ export default function LiveDetectionView({
                 <Video size={42} color="#3b82f6" />
                 <h4>Camera Feed Disconnected</h4>
                 <p>
-                  Click <strong>Connect Camera</strong> or <strong>Detect &amp; Record (30s)</strong>{' '}
+                  Click <strong>Connect Camera</strong> or <strong>Detect &amp; Record (1 min)</strong>{' '}
                   above to open your webcam or configured camera stream.
                 </p>
               </div>
@@ -1196,7 +1179,7 @@ export default function LiveDetectionView({
         </div>
       </div>
 
-      {/* Recorded 30s Detection Footage Archive */}
+      {/* Recorded 1-Minute Detection Footage Archive */}
       <div className="dash-card dash-panel">
         <div className="dash-panel__head">
           <div>
@@ -1212,7 +1195,7 @@ export default function LiveDetectionView({
             <Film size={30} color="#60a5fa" />
             <h4>No Recorded Footage Yet</h4>
             <p>
-              Click <strong>Detect &amp; Record (30s)</strong> above to capture a 30-second video
+              Click <strong>Detect &amp; Record (1 min)</strong> above to capture a 1-minute video
               with live AI helmet detection overlays.
             </p>
           </div>

@@ -1,5 +1,4 @@
-const API_ORIGIN = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '');
-const BASE = `${API_ORIGIN}/api`;
+const BASE = '/api';
 
 async function apiRequest(path, options = {}) {
   const response = await fetch(`${BASE}${path}`, {

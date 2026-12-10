@@ -1,12 +1,6 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 
-function resolveBasePath() {
-  const raw = process.env.VITE_BASE_PATH || '/';
-  const withLeading = raw.startsWith('/') ? raw : `/${raw}`;
-  return withLeading.endsWith('/') ? withLeading : `${withLeading}/`;
-}
-
 /**
  * Prevents the frontend dev server from serving anything under /backend (such as users.json).
  */
@@ -34,7 +28,6 @@ function blockBackendStaticAccess() {
 }
 
 export default defineConfig({
-  base: resolveBasePath(),
   plugins: [react(), blockBackendStaticAccess()],
   server: {
     port: 3000,
