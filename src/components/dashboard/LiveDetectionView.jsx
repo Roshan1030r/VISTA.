@@ -39,8 +39,11 @@ import {
   capturePhoto,
   getPhotoImageUrl,
   deletePhoto,
+  downloadStorageAsset,
+  getDetectWsUrl,
   formatDateTime,
 } from '../../services/dashboardApi';
+import { getSupabaseAccessToken } from '../../services/authApi';
 
 const RECORD_DURATION_SECONDS = 60;
 
@@ -580,8 +583,12 @@ export default function LiveDetectionView({
     detectingRef.current = true;
     setDetecting(true);
 
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${proto}//${window.location.host}/api/ws/detect`;
+    const token = await getSupabaseAccessToken().catch(() => '');
+    const wsUrl = getDetectWsUrl(token || '');
+    if (!wsUrl) {
+      scheduleNextFrame();
+      return true;
+    }
     try {
       const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
@@ -1079,7 +1086,9 @@ export default function LiveDetectionView({
               <Cpu size={20} color="#f59e0b" />
               <div>
                 <h3 className="model-setup-card__title">
-                  Trained YOLO Helmet Model Weights Required ({modelStatus.status})
+                  {modelStatus.status === 'cloud_frontend'
+                    ? 'AI Vision Server Offline (Browser Webcam & Photo Storage Active)'
+                    : `Trained YOLO Helmet Model Weights Required (${modelStatus.status})`}
                 </h3>
                 <p className="model-setup-card__err">{modelStatus.error_detail}</p>
               </div>
@@ -1270,7 +1279,7 @@ export default function LiveDetectionView({
                 {sessionViolations.map((v) => (
                   <div key={v.id} className="session-vio-item">
                     <img
-                      src={getViolationImageUrl(v.id)}
+                      src={getViolationImageUrl(v)}
                       alt={`Evidence ${v.id}`}
                       className="session-vio-item__img"
                     />
@@ -1320,7 +1329,7 @@ export default function LiveDetectionView({
             {recordings.map((rec) => (
               <div key={rec.id} className="recording-card">
                 <video
-                  src={getRecordingVideoUrl(rec.id)}
+                  src={getRecordingVideoUrl(rec)}
                   controls
                   preload="metadata"
                   className="recording-card__video"
@@ -1337,14 +1346,20 @@ export default function LiveDetectionView({
                     </span>
                   </div>
                   <div className="recording-card__actions">
-                    <a
-                      href={getRecordingVideoUrl(rec.id, true)}
+                    <button
+                      type="button"
                       className="btn btn-glass dash-btn-xs"
-                      download
+                      disabled={!getRecordingVideoUrl(rec, true)}
+                      onClick={() =>
+                        downloadStorageAsset(
+                          getRecordingVideoUrl(rec, true),
+                          rec.video_file || `vista-recording-${rec.id}.webm`
+                        )
+                      }
                     >
                       <Download size={13} />
                       Download
-                    </a>
+                    </button>
                     <button
                       type="button"
                       className="btn btn-danger-outline dash-btn-xs"
@@ -1392,7 +1407,7 @@ export default function LiveDetectionView({
                   title="Inspect photo"
                 >
                   <img
-                    src={getPhotoImageUrl(photo.id)}
+                    src={getPhotoImageUrl(photo)}
                     alt={`Captured photo from ${photo.camera_name}`}
                     className="photo-card__img"
                     loading="lazy"
@@ -1418,14 +1433,19 @@ export default function LiveDetectionView({
                       <Eye size={13} />
                       View
                     </button>
-                    <a
-                      href={getPhotoImageUrl(photo.id, true)}
+                    <button
+                      type="button"
                       className="btn btn-glass dash-btn-xs"
-                      download
+                      onClick={() =>
+                        downloadStorageAsset(
+                          getPhotoImageUrl(photo, true),
+                          photo.image_file || `vista-photo-${photo.id}.jpg`
+                        )
+                      }
                     >
                       <Download size={13} />
                       Download
-                    </a>
+                    </button>
                     <button
                       type="button"
                       className="btn btn-danger-outline dash-btn-xs"
@@ -1470,7 +1490,7 @@ export default function LiveDetectionView({
 
             <div className="evidence-modal-img-wrap">
               <img
-                src={getPhotoImageUrl(inspectedPhoto.id)}
+                src={getPhotoImageUrl(inspectedPhoto)}
                 alt={`Captured photo ${inspectedPhoto.id}`}
                 className="evidence-modal-img"
               />
@@ -1492,14 +1512,19 @@ export default function LiveDetectionView({
                 <strong>{inspectedPhoto.no_helmets_detected}</strong>
               </span>
               <div style={{ display: 'flex', gap: 8 }}>
-                <a
-                  href={getPhotoImageUrl(inspectedPhoto.id, true)}
+                <button
+                  type="button"
                   className="btn btn-primary dash-btn-sm"
-                  download
+                  onClick={() =>
+                    downloadStorageAsset(
+                      getPhotoImageUrl(inspectedPhoto, true),
+                      inspectedPhoto.image_file || `vista-photo-${inspectedPhoto.id}.jpg`
+                    )
+                  }
                 >
                   <Download size={15} />
                   Download JPG
-                </a>
+                </button>
                 <button
                   type="button"
                   className="btn btn-danger dash-btn-sm"

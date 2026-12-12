@@ -2,6 +2,7 @@ import React from 'react';
 import { X, Download, CheckCircle2, XCircle, Trash2 } from 'lucide-react';
 import {
   getViolationImageUrl,
+  downloadStorageAsset,
   formatDateTime,
   updateViolationStatus,
   deleteViolation,
@@ -44,7 +45,7 @@ export default function ViolationDetailModal({ violation, onClose, onUpdated }) 
           <div className="evidence-modal-grid">
             <div className="evidence-modal-img-wrap">
               <img
-                src={getViolationImageUrl(violation.id)}
+                src={getViolationImageUrl(violation)}
                 alt={`Violation ${violation.id}`}
                 className="evidence-modal-img"
               />
@@ -77,14 +78,19 @@ export default function ViolationDetailModal({ violation, onClose, onUpdated }) 
               </div>
 
               <div className="evidence-modal-actions">
-                <a
-                  href={getViolationImageUrl(violation.id, true)}
+                <button
+                  type="button"
                   className="btn btn-primary dash-btn-sm"
-                  download
+                  onClick={() =>
+                    downloadStorageAsset(
+                      getViolationImageUrl(violation, true),
+                      violation.screenshot_file || `violation-${violation.id}.jpg`
+                    )
+                  }
                 >
                   <Download size={15} />
                   Download Image
-                </a>
+                </button>
                 <button
                   type="button"
                   className="btn btn-console dash-btn-sm"

@@ -3,6 +3,7 @@ import base64
 import functools
 import json
 import logging
+import os
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -121,6 +122,12 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+_extra_origins = [
+    origin.strip()
+    for origin in os.getenv("FRONTEND_ORIGIN", "").split(",")
+    if origin.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -128,6 +135,8 @@ app.add_middleware(
         "http://127.0.0.1:3000",
         "http://localhost:4173",
         "http://127.0.0.1:4173",
+        "https://vista-eta-nine.vercel.app",
+        *_extra_origins,
     ],
     allow_credentials=True,
     allow_methods=["*"],
@@ -471,7 +480,7 @@ def detect_single_frame(
 
 @app.websocket("/api/ws/detect")
 async def websocket_detect(websocket: WebSocket):
-    token = websocket.cookies.get(SESSION_COOKIE_NAME)
+    token = websocket.query_params.get("token") or websocket.cookies.get(SESSION_COOKIE_NAME)
     claims = verify_session_token(token or "")
 
     if not claims:

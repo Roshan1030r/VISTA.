@@ -14,6 +14,7 @@ __pycache__/
 .venv/
 venv/
 .pytest_cache/
+.vercel/
 
 # Local runtime media, SQLite caches & model binaries
 backend/data/

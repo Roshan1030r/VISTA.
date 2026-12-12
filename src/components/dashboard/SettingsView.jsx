@@ -62,7 +62,7 @@ export default function SettingsView({
       });
       onSettingsUpdated(res.settings);
       onModelUpdated(res.model_status);
-      setFeedback({ type: 'ok', text: 'Settings saved to SQLite database.' });
+      setFeedback({ type: 'ok', text: 'Settings saved to Supabase Postgres database.' });
     } catch (err) {
       setFeedback({ type: 'error', text: err.message || 'Failed to save settings.' });
     } finally {

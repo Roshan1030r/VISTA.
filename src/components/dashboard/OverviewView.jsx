@@ -94,7 +94,9 @@ export default function OverviewView({
             <Cpu size={20} className="dash-banner__icon" />
             <div>
               <div className="dash-banner__title">
-                YOLO Helmet Model Weights Required ({modelStatus.status.toUpperCase()})
+                {modelStatus.status === 'cloud_frontend'
+                  ? 'AI Inference Server Disconnected (Supabase Database & Photo Storage Active)'
+                  : `YOLO Helmet Model Weights Required (${modelStatus.status.toUpperCase()})`}
               </div>
               <p className="dash-banner__text">{modelStatus.error_detail}</p>
             </div>
@@ -199,7 +201,7 @@ export default function OverviewView({
               <div key={v.id} className="violation-mini-card">
                 <div className="violation-mini-card__thumb">
                   <img
-                    src={getViolationImageUrl(v.id)}
+                    src={getViolationImageUrl(v)}
                     alt={`Violation ${v.id} on ${v.camera_name}`}
                   />
                   <span className={`status-pill status-pill--${v.status}`}>{v.status}</span>

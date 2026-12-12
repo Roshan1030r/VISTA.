@@ -4,6 +4,7 @@ import LandingPage from './pages/LandingPage';
 import AuthPage from './pages/AuthPage';
 import DashboardPage from './pages/DashboardPage';
 import { fetchCurrentUser, logoutUser } from './services/authApi';
+import { supabase } from './lib/supabaseClient';
 
 function normalizePath(pathname) {
   const clean = (pathname || '/').replace(/\/+$/, '') || '/';
@@ -26,27 +27,50 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'auto' });
   }, []);
 
-  // Verify existing local session on load so auth survives restarts and page refreshes
+  // Verify existing Supabase session on load and listen for auth state / confirmation redirects
   useEffect(() => {
     let mounted = true;
+    const hadAuthCallback =
+      typeof window !== 'undefined' &&
+      (window.location.hash.includes('access_token=') ||
+        window.location.search.includes('code=') ||
+        window.location.search.includes('token_hash='));
+
     fetchCurrentUser()
       .then((currentUser) => {
-        if (mounted) {
-          setUser(currentUser);
-          setAuthChecked(true);
+        if (!mounted) return;
+        setUser(currentUser);
+        setAuthChecked(true);
+        if (currentUser && hadAuthCallback) {
+          navigate('/dashboard', { replace: true });
         }
       })
       .catch(() => {
-        if (mounted) {
-          setUser(null);
+        if (!mounted) return;
+        setUser(null);
+        setAuthChecked(true);
+      });
+
+    const subscription = supabase?.auth?.onAuthStateChange(async (event) => {
+      if (!mounted) return;
+      if (event === 'SIGNED_OUT') {
+        setUser(null);
+        return;
+      }
+      if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED') {
+        const currentUser = await fetchCurrentUser().catch(() => null);
+        if (mounted && currentUser) {
+          setUser(currentUser);
           setAuthChecked(true);
         }
-      });
+      }
+    });
 
     return () => {
       mounted = false;
+      subscription?.data?.subscription?.unsubscribe?.();
     };
-  }, []);
+  }, [navigate]);
 
   // Keep browser Back / Forward navigation synchronized
   useEffect(() => {

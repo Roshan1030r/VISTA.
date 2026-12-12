@@ -1,32 +1,286 @@
-const BASE = '/api';
+import { supabase } from '../lib/supabaseClient';
+import { getSupabaseAccessToken, requireSupabase } from './authApi';
 
-async function apiRequest(path, options = {}) {
-  const response = await fetch(`${BASE}${path}`, {
-    credentials: 'include',
-    ...options,
+const STORAGE_BUCKET = 'vista-photos';
+
+const DEFAULT_SETTINGS = {
+  detection_mode: 'auto',
+  model_path: 'backend/models/helmet_best.pt',
+  confidence_threshold: 0.45,
+  cooldown_seconds: 30,
+  confirm_frames: 2,
+  notifications_enabled: true,
+  sound_alerts_enabled: true,
+  helmet_class_names:
+    'helmet,hardhat,with_helmet,with helmet,safety_helmet,helmet detected,helmet_detected',
+  no_helmet_class_names:
+    'no_helmet,no-helmet,without_helmet,without helmet,no_hardhat,no helmet,no helmet detected,no_helmet_detected,head',
+};
+
+const isLocalHost =
+  typeof window !== 'undefined' &&
+  ['localhost', '127.0.0.1'].includes(window.location.hostname);
+
+const rawApiBase = String(import.meta.env.VITE_API_BASE_URL || '')
+  .trim()
+  .replace(/\/+$/, '');
+
+export const AI_BASE = rawApiBase
+  ? rawApiBase.endsWith('/api')
+    ? rawApiBase
+    : `${rawApiBase}/api`
+  : isLocalHost
+    ? '/api'
+    : '';
+
+const _seededUsers = new Set();
+const _signedViewCache = new Map();
+const _signedDownloadCache = new Map();
+const _localRecordingUrlCache = new Map();
+
+function buildOfflineModelStatus() {
+  return {
+    ready: false,
+    status: 'cloud_frontend',
+    active_engine: 'none',
+    yolo_status: 'offline',
+    loaded_path: null,
+    classes: [],
+    error_detail:
+      'Live YOLO/OpenCV inference requires the Python FastAPI AI server (set VITE_API_BASE_URL or run backend locally). Supabase Auth, Postgres records, and Photo Capture to Supabase Storage are active.',
+    setup_instructions: [
+      'Supabase Auth, Postgres telemetry/violations/settings, and Photo Capture to Supabase Storage work directly in this web app.',
+      'To enable live YOLO bounding-box detection on Vercel, host backend/ on a Python server and configure VITE_API_BASE_URL.',
+      'For local testing, run `npm run backend` alongside `npm run dev`.',
+    ],
+  };
+}
+
+async function getAuthContext() {
+  const client = requireSupabase();
+  const { data: sessionData } = await client.auth.getSession();
+  const session = sessionData?.session;
+  if (!session?.user?.id) {
+    const err = new Error('Authentication required. Please log in.');
+    err.status = 401;
+    throw err;
+  }
+  return {
+    client,
+    session,
+    user: session.user,
+    userId: session.user.id,
+    accessToken: session.access_token,
+  };
+}
+
+async function ensureUserWorkspace(client, userId) {
+  if (!userId || _seededUsers.has(userId)) return;
+
+  try {
+    const { data: cams } = await client.from('cameras').select('id').limit(1);
+    if (Array.isArray(cams) && cams.length === 0) {
+      await client.from('cameras').insert({
+        user_id: userId,
+        name: 'Primary Webcam',
+        source_type: 'browser_webcam',
+        source_uri: 'default',
+        zone: 'Local Workstation',
+        is_active: 1,
+        status: 'disconnected',
+        last_error: '',
+      });
+    }
+
+    const { data: existingSettings } = await client
+      .from('user_settings')
+      .select('key');
+    const existingKeys = new Set((existingSettings || []).map((r) => r.key));
+    const missing = Object.entries(DEFAULT_SETTINGS)
+      .filter(([k]) => !existingKeys.has(k))
+      .map(([k, v]) => ({
+        user_id: userId,
+        key: k,
+        value: String(v),
+      }));
+
+    if (missing.length > 0) {
+      await client
+        .from('user_settings')
+        .upsert(missing, { onConflict: 'user_id,key' });
+    }
+
+    _seededUsers.add(userId);
+  } catch {
+    // Allow retries cleanly if transient Postgres error occurred
+  }
+}
+
+function formatSettingsFromRows(rows = []) {
+  const map = {};
+  rows.forEach((r) => {
+    if (r?.key in DEFAULT_SETTINGS) {
+      map[r.key] = String(r.value ?? DEFAULT_SETTINGS[r.key]);
+    }
+  });
+  return {
+    detection_mode: map.detection_mode ?? DEFAULT_SETTINGS.detection_mode,
+    model_path: map.model_path ?? DEFAULT_SETTINGS.model_path,
+    confidence_threshold: Number(
+      map.confidence_threshold ?? DEFAULT_SETTINGS.confidence_threshold
+    ),
+    cooldown_seconds: Number.parseInt(
+      map.cooldown_seconds ?? DEFAULT_SETTINGS.cooldown_seconds,
+      10
+    ),
+    confirm_frames: Number.parseInt(
+      map.confirm_frames ?? DEFAULT_SETTINGS.confirm_frames,
+      10
+    ),
+    notifications_enabled:
+      String(map.notifications_enabled ?? DEFAULT_SETTINGS.notifications_enabled).toLowerCase() ===
+      'true',
+    sound_alerts_enabled:
+      String(map.sound_alerts_enabled ?? DEFAULT_SETTINGS.sound_alerts_enabled).toLowerCase() ===
+      'true',
+    helmet_class_names:
+      map.helmet_class_names ?? DEFAULT_SETTINGS.helmet_class_names,
+    no_helmet_class_names:
+      map.no_helmet_class_names ?? DEFAULT_SETTINGS.no_helmet_class_names,
+  };
+}
+
+async function resolveStorageSignedUrls(client, paths = []) {
+  const unique = Array.from(new Set(paths.filter(Boolean)));
+  const viewUrls = {};
+  const downloadUrls = {};
+  if (unique.length === 0) return { viewUrls, downloadUrls };
+
+  try {
+    const { data } = await client.storage
+      .from(STORAGE_BUCKET)
+      .createSignedUrls(unique, 3600);
+    if (Array.isArray(data)) {
+      data.forEach((item) => {
+        if (item?.path && item?.signedUrl) {
+          viewUrls[item.path] = item.signedUrl;
+          downloadUrls[item.path] = `${item.signedUrl}${
+            item.signedUrl.includes('?') ? '&' : '?'
+          }download=${encodeURIComponent(item.path.split('/').pop() || 'vista-evidence.jpg')}`;
+        }
+      });
+    }
+  } catch {
+    // Fall back gracefully if a file does not exist
+  }
+
+  return { viewUrls, downloadUrls };
+}
+
+async function hydrateViolations(client, userId, rows = []) {
+  if (!rows.length) return [];
+  const normalized = rows.map((v) => {
+    const path =
+      v.storage_path ||
+      (v.screenshot_file
+        ? `${userId}/violations/${v.screenshot_file.split('/').pop()}`
+        : '');
+    return {
+      ...v,
+      confidence: Number(v.confidence || 0),
+      storage_path: path,
+    };
   });
 
+  const { viewUrls, downloadUrls } = await resolveStorageSignedUrls(
+    client,
+    normalized.map((v) => v.storage_path)
+  );
+
+  return normalized.map((v) => {
+    const viewUrl = viewUrls[v.storage_path] || '';
+    const dlUrl = downloadUrls[v.storage_path] || viewUrl;
+    if (viewUrl) _signedViewCache.set(`vio:${v.id}`, viewUrl);
+    if (dlUrl) _signedDownloadCache.set(`vio:${v.id}`, dlUrl);
+    return {
+      ...v,
+      image_url: viewUrl,
+      download_url: dlUrl,
+    };
+  });
+}
+
+async function hydratePhotos(client, userId, rows = []) {
+  if (!rows.length) return [];
+  const normalized = rows.map((p) => {
+    const path =
+      p.storage_path ||
+      (p.image_file
+        ? `${userId}/photos/${p.image_file.split('/').pop()}`
+        : '');
+    return {
+      ...p,
+      storage_path: path,
+    };
+  });
+
+  const { viewUrls, downloadUrls } = await resolveStorageSignedUrls(
+    client,
+    normalized.map((p) => p.storage_path)
+  );
+
+  return normalized.map((p) => {
+    const viewUrl = viewUrls[p.storage_path] || '';
+    const dlUrl = downloadUrls[p.storage_path] || viewUrl;
+    if (viewUrl) _signedViewCache.set(`photo:${p.id}`, viewUrl);
+    if (dlUrl) _signedDownloadCache.set(`photo:${p.id}`, dlUrl);
+    return {
+      ...p,
+      image_url: viewUrl,
+      download_url: dlUrl,
+    };
+  });
+}
+
+async function aiApiRequest(path, options = {}) {
+  if (!AI_BASE) {
+    const err = new Error('Python AI inference backend is not configured.');
+    err.status = 503;
+    throw err;
+  }
+
+  const token = await getSupabaseAccessToken();
+  const headers = new Headers(options.headers || {});
+  if (token && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+
+  const response = await fetch(`${AI_BASE}${path}`, {
+    credentials: 'include',
+    ...options,
+    headers,
+  });
+
+  const contentType = response.headers.get('content-type') || '';
   if (options.rawResponse) {
     if (!response.ok) {
-      let msg = 'Request failed.';
-      try {
-        const errBody = await response.json();
+      let msg = 'AI request failed.';
+      if (contentType.includes('application/json')) {
+        const errBody = await response.json().catch(() => null);
         msg = errBody?.detail || msg;
-      } catch {
-        // ignore parse failure
       }
       throw new Error(msg);
     }
     return response;
   }
 
-  let data = null;
-  try {
-    data = await response.json();
-  } catch {
-    data = null;
+  if (!contentType.includes('application/json')) {
+    const err = new Error('Python AI inference backend is unreachable.');
+    err.status = response.status || 503;
+    throw err;
   }
 
+  const data = await response.json().catch(() => null);
   if (!response.ok) {
     let message = 'Request failed.';
     if (data && typeof data.detail === 'string') {
@@ -41,208 +295,975 @@ async function apiRequest(path, options = {}) {
   return data;
 }
 
-export function getOverview() {
-  return apiRequest('/dashboard/overview');
+export function getDetectWsUrl(accessToken = '') {
+  if (!AI_BASE || typeof window === 'undefined') return '';
+  let baseUrl = '';
+  if (AI_BASE.startsWith('http://') || AI_BASE.startsWith('https://')) {
+    const parsed = new URL(AI_BASE);
+    parsed.protocol = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
+    baseUrl = `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}/ws/detect`;
+  } else {
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    baseUrl = `${proto}//${window.location.host}${AI_BASE}/ws/detect`;
+  }
+  return accessToken ? `${baseUrl}?token=${encodeURIComponent(accessToken)}` : baseUrl;
 }
 
-export function getModelStatus() {
-  return apiRequest('/detection/model-status');
+export async function getOverview() {
+  const { client, userId } = await getAuthContext();
+  await ensureUserWorkspace(client, userId);
+
+  const [eventsRes, violationsRes, camerasRes, ntfRes] = await Promise.all([
+    client
+      .from('detection_events')
+      .select('persons_count,helmet_count,no_helmet_count'),
+    client
+      .from('violations')
+      .select('*')
+      .order('detected_at', { ascending: false }),
+    client.from('cameras').select('id,status').eq('status', 'connected'),
+    client.from('notifications').select('id').eq('is_read', false),
+  ]);
+
+  const events = eventsRes.data || [];
+  const totalPersons = events.reduce((acc, e) => acc + Number(e.persons_count || 0), 0);
+  const helmetDetected = events.reduce((acc, e) => acc + Number(e.helmet_count || 0), 0);
+  const noHelmetDetected = events.reduce((acc, e) => acc + Number(e.no_helmet_count || 0), 0);
+  const violations = violationsRes.data || [];
+  const compliancePct =
+    totalPersons > 0 ? Math.round((helmetDetected / totalPersons) * 1000) / 10 : 0;
+
+  const recentHydrated = await hydrateViolations(client, userId, violations.slice(0, 6));
+
+  return {
+    total_persons_detected: totalPersons,
+    helmet_detected: helmetDetected,
+    no_helmet_detected: noHelmetDetected,
+    total_violations: violations.length,
+    active_cameras: (camerasRes.data || []).length,
+    safety_compliance_percentage: compliancePct,
+    unread_notifications: (ntfRes.data || []).length,
+    recent_violations: recentHydrated,
+  };
 }
 
-export function reloadModel() {
-  return apiRequest('/detection/model/reload', { method: 'POST' });
+export async function getModelStatus() {
+  if (!AI_BASE) return buildOfflineModelStatus();
+  try {
+    return await aiApiRequest('/detection/model-status');
+  } catch {
+    return buildOfflineModelStatus();
+  }
+}
+
+export async function reloadModel() {
+  if (!AI_BASE) {
+    return buildOfflineModelStatus();
+  }
+  return aiApiRequest('/detection/model/reload', { method: 'POST' });
 }
 
 export function uploadModelWeights(file) {
+  if (!AI_BASE) {
+    return Promise.reject(
+      new Error(
+        'Uploading .pt YOLO weights requires a running Python FastAPI AI backend (VITE_API_BASE_URL or localhost backend).'
+      )
+    );
+  }
   const form = new FormData();
   form.append('file', file);
-  return apiRequest('/detection/model/upload', {
+  return aiApiRequest('/detection/model/upload', {
     method: 'POST',
     body: form,
   });
 }
 
 export function detectFrame(payload) {
-  return apiRequest('/detection/frame', {
+  return aiApiRequest('/detection/frame', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
 }
 
-export function listCameras() {
-  return apiRequest('/cameras');
+export async function listCameras() {
+  const { client, userId } = await getAuthContext();
+  await ensureUserWorkspace(client, userId);
+
+  const { data, error } = await client
+    .from('cameras')
+    .select('*')
+    .order('created_at', { ascending: true });
+  if (error) throw new Error(error.message);
+  return { cameras: data || [] };
 }
 
-export function createCamera(payload) {
-  return apiRequest('/cameras', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
+export async function createCamera(payload) {
+  const { client, userId } = await getAuthContext();
+  await ensureUserWorkspace(client, userId);
+
+  const { data, error } = await client
+    .from('cameras')
+    .insert({
+      user_id: userId,
+      name: String(payload.name || '').trim(),
+      source_type: payload.source_type || 'rtsp_ip',
+      source_uri: String(payload.source_uri || '').trim(),
+      zone: String(payload.zone || '').trim(),
+      is_active: 1,
+      status: 'disconnected',
+      last_error: '',
+    })
+    .select('*')
+    .single();
+  if (error) throw new Error(error.message);
+  return { camera: data };
+}
+
+export async function updateCamera(cameraId, payload) {
+  const { client } = await getAuthContext();
+  const updates = { updated_at: new Date().toISOString() };
+  ['name', 'source_type', 'source_uri', 'zone'].forEach((k) => {
+    if (payload[k] !== undefined) updates[k] = String(payload[k]).trim();
   });
+  if (payload.is_active !== undefined) {
+    updates.is_active = Number(payload.is_active);
+  }
+
+  const { data, error } = await client
+    .from('cameras')
+    .update(updates)
+    .eq('id', cameraId)
+    .select('*')
+    .single();
+  if (error) throw new Error(error.message);
+  return { camera: data };
 }
 
-export function updateCamera(cameraId, payload) {
-  return apiRequest(`/cameras/${encodeURIComponent(cameraId)}`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
+export async function deleteCamera(cameraId) {
+  if (AI_BASE) {
+    await aiApiRequest(`/cameras/${encodeURIComponent(cameraId)}/disconnect`, {
+      method: 'POST',
+    }).catch(() => {});
+  }
+  const { client } = await getAuthContext();
+  const { error } = await client.from('cameras').delete().eq('id', cameraId);
+  if (error) throw new Error(error.message);
+  return { deleted: true };
 }
 
-export function deleteCamera(cameraId) {
-  return apiRequest(`/cameras/${encodeURIComponent(cameraId)}`, {
-    method: 'DELETE',
-  });
+export async function connectCamera(cameraId) {
+  const { client } = await getAuthContext();
+  const { data: cam } = await client
+    .from('cameras')
+    .select('*')
+    .eq('id', cameraId)
+    .maybeSingle();
+
+  if (cam && cam.source_type !== 'browser_webcam' && AI_BASE) {
+    try {
+      return await aiApiRequest(`/cameras/${encodeURIComponent(cameraId)}/connect`, {
+        method: 'POST',
+      });
+    } catch (err) {
+      if (err.status !== 503 && !String(err.message).includes('unreachable')) {
+        throw err;
+      }
+    }
+  }
+
+  if (cam && cam.source_type !== 'browser_webcam' && !AI_BASE) {
+    throw new Error(
+      'RTSP/USB backend camera streams require a running Python AI server. Select Primary Webcam to use your browser camera.'
+    );
+  }
+
+  const { error } = await client
+    .from('cameras')
+    .update({ status: 'connected', last_error: '', updated_at: new Date().toISOString() })
+    .eq('id', cameraId);
+  if (error) throw new Error(error.message);
+  return { status: 'connected', message: 'Camera connected.' };
 }
 
-export function connectCamera(cameraId) {
-  return apiRequest(`/cameras/${encodeURIComponent(cameraId)}/connect`, { method: 'POST' });
-}
-
-export function disconnectCamera(cameraId) {
-  return apiRequest(`/cameras/${encodeURIComponent(cameraId)}/disconnect`, { method: 'POST' });
+export async function disconnectCamera(cameraId) {
+  if (AI_BASE) {
+    await aiApiRequest(`/cameras/${encodeURIComponent(cameraId)}/disconnect`, {
+      method: 'POST',
+    }).catch(() => {});
+  }
+  const { client } = await getAuthContext();
+  await client
+    .from('cameras')
+    .update({ status: 'disconnected', updated_at: new Date().toISOString() })
+    .eq('id', cameraId);
+  return { status: 'disconnected', message: 'Camera disconnected.' };
 }
 
 export function startCameraDetection(cameraId) {
-  return apiRequest(`/cameras/${encodeURIComponent(cameraId)}/detection/start`, {
+  return aiApiRequest(`/cameras/${encodeURIComponent(cameraId)}/detection/start`, {
     method: 'POST',
   });
 }
 
 export function stopCameraDetection(cameraId) {
-  return apiRequest(`/cameras/${encodeURIComponent(cameraId)}/detection/stop`, {
+  if (!AI_BASE) return Promise.resolve({ status: 'stopped' });
+  return aiApiRequest(`/cameras/${encodeURIComponent(cameraId)}/detection/stop`, {
     method: 'POST',
-  });
+  }).catch(() => ({ status: 'stopped' }));
 }
 
 export function getCameraTelemetry(cameraId) {
-  return apiRequest(`/cameras/${encodeURIComponent(cameraId)}/telemetry`);
+  return aiApiRequest(`/cameras/${encodeURIComponent(cameraId)}/telemetry`);
 }
 
 export function getCameraStreamUrl(cameraId) {
-  return `${BASE}/cameras/${encodeURIComponent(cameraId)}/stream`;
+  if (!AI_BASE) return '';
+  return `${AI_BASE}/cameras/${encodeURIComponent(cameraId)}/stream`;
 }
 
-export function listViolations(filters = {}) {
-  const params = new URLSearchParams();
-  Object.entries(filters).forEach(([k, v]) => {
-    if (v !== undefined && v !== null && String(v).trim() !== '') {
-      params.set(k, String(v));
+export async function listViolations(filters = {}) {
+  const { client, userId } = await getAuthContext();
+  let query = client
+    .from('violations')
+    .select('*')
+    .order('detected_at', { ascending: false });
+
+  if (filters.camera_id) query = query.eq('camera_id', filters.camera_id);
+  if (filters.status) query = query.eq('status', filters.status);
+  if (filters.date_from) query = query.gte('detected_at', `${filters.date_from}T00:00:00Z`);
+  if (filters.date_to) query = query.lte('detected_at', `${filters.date_to}T23:59:59Z`);
+
+  const limit = Number(filters.limit || 200);
+  query = query.limit(limit);
+
+  const { data, error } = await query;
+  if (error) throw new Error(error.message);
+
+  let rows = data || [];
+  if (filters.search && String(filters.search).trim()) {
+    const q = String(filters.search).trim().toLowerCase();
+    rows = rows.filter((v) =>
+      [v.id, v.camera_name, v.zone, v.track_id].some((field) =>
+        String(field || '')
+          .toLowerCase()
+          .includes(q)
+      )
+    );
+  }
+
+  const hydrated = await hydrateViolations(client, userId, rows);
+  return { violations: hydrated };
+}
+
+export async function updateViolationStatus(violationId, status) {
+  const { client } = await getAuthContext();
+  const { data, error } = await client
+    .from('violations')
+    .update({ status })
+    .eq('id', violationId)
+    .select('*')
+    .single();
+  if (error) throw new Error(error.message);
+  return { violation: data };
+}
+
+export async function deleteViolation(violationId) {
+  const { client, userId } = await getAuthContext();
+  const { data: row } = await client
+    .from('violations')
+    .select('storage_path,screenshot_file')
+    .eq('id', violationId)
+    .maybeSingle();
+
+  const { error } = await client.from('violations').delete().eq('id', violationId);
+  if (error) throw new Error(error.message);
+
+  const storagePath =
+    row?.storage_path ||
+    (row?.screenshot_file
+      ? `${userId}/violations/${row.screenshot_file.split('/').pop()}`
+      : '');
+  if (storagePath) {
+    await client.storage.from(STORAGE_BUCKET).remove([storagePath]).catch(() => {});
+  }
+  return { deleted: true };
+}
+
+export function getViolationImageUrl(violationOrId, download = false) {
+  if (violationOrId && typeof violationOrId === 'object') {
+    const cacheUrl = download
+      ? violationOrId.download_url || _signedDownloadCache.get(`vio:${violationOrId.id}`)
+      : violationOrId.image_url || _signedViewCache.get(`vio:${violationOrId.id}`);
+    if (cacheUrl) return cacheUrl;
+    if (AI_BASE) {
+      return `${AI_BASE}/violations/${encodeURIComponent(violationOrId.id)}/image${
+        download ? '?download=1' : ''
+      }`;
     }
+    return '';
+  }
+
+  const id = String(violationOrId || '');
+  const cached = download
+    ? _signedDownloadCache.get(`vio:${id}`) || _signedViewCache.get(`vio:${id}`)
+    : _signedViewCache.get(`vio:${id}`);
+  if (cached) return cached;
+  return AI_BASE
+    ? `${AI_BASE}/violations/${encodeURIComponent(id)}/image${download ? '?download=1' : ''}`
+    : '';
+}
+
+function getBucketLabel(isoStr, period) {
+  const d = new Date(isoStr || Date.now());
+  if (Number.isNaN(d.getTime())) return 'unknown';
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  if (period === 'monthly') return `${y}-${m}`;
+  if (period === 'weekly') {
+    const startOfYear = new Date(Date.UTC(y, 0, 1));
+    const weekNum = Math.floor((d - startOfYear) / (7 * 24 * 60 * 60 * 1000));
+    return `${y}-W${String(weekNum).padStart(2, '0')}`;
+  }
+  return `${y}-${m}-${day}`;
+}
+
+export async function getAnalyticsSummary(period = 'daily') {
+  const { client, userId } = await getAuthContext();
+  const validPeriod = ['daily', 'weekly', 'monthly'].includes(period) ? period : 'daily';
+  const daysBack = validPeriod === 'monthly' ? 365 : validPeriod === 'weekly' ? 84 : 14;
+  const since = new Date(Date.now() - daysBack * 24 * 60 * 60 * 1000).toISOString();
+
+  const [eventsRes, violationsRes] = await Promise.all([
+    client
+      .from('detection_events')
+      .select('persons_count,helmet_count,no_helmet_count,recorded_at')
+      .gte('recorded_at', since),
+    client
+      .from('violations')
+      .select('*')
+      .gte('detected_at', since)
+      .order('detected_at', { ascending: false })
+      .limit(200),
+  ]);
+
+  const events = eventsRes.data || [];
+  const violations = violationsRes.data || [];
+
+  const totalPersons = events.reduce((acc, e) => acc + Number(e.persons_count || 0), 0);
+  const helmetDetected = events.reduce((acc, e) => acc + Number(e.helmet_count || 0), 0);
+  const noHelmetDetected = events.reduce((acc, e) => acc + Number(e.no_helmet_count || 0), 0);
+  const compliancePct =
+    totalPersons > 0 ? Math.round((helmetDetected / totalPersons) * 1000) / 10 : 0;
+
+  const buckets = {};
+  events.forEach((e) => {
+    const label = getBucketLabel(e.recorded_at, validPeriod);
+    if (!buckets[label]) {
+      buckets[label] = { persons: 0, helmets: 0, no_helmets: 0, violations: 0 };
+    }
+    buckets[label].persons += Number(e.persons_count || 0);
+    buckets[label].helmets += Number(e.helmet_count || 0);
+    buckets[label].no_helmets += Number(e.no_helmet_count || 0);
   });
-  const qs = params.toString();
-  return apiRequest(`/violations${qs ? `?${qs}` : ''}`);
-}
 
-export function updateViolationStatus(violationId, status) {
-  return apiRequest(`/violations/${encodeURIComponent(violationId)}`, {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ status }),
+  const camAgg = {};
+  violations.forEach((v) => {
+    const label = getBucketLabel(v.detected_at, validPeriod);
+    if (!buckets[label]) {
+      buckets[label] = { persons: 0, helmets: 0, no_helmets: 0, violations: 0 };
+    }
+    buckets[label].violations += 1;
+    if (buckets[label].persons === 0) {
+      buckets[label].persons += 1;
+      buckets[label].no_helmets += 1;
+    }
+
+    const cname = String(v.camera_name || 'Unknown Camera');
+    if (!camAgg[cname]) camAgg[cname] = { count: 0, confSum: 0 };
+    camAgg[cname].count += 1;
+    camAgg[cname].confSum += Number(v.confidence || 0);
   });
+
+  const series = Object.keys(buckets)
+    .sort()
+    .map((label) => {
+      const b = buckets[label];
+      return {
+        label,
+        persons: b.persons,
+        helmets: b.helmets,
+        no_helmets: b.no_helmets,
+        violations: b.violations,
+        compliance_pct: b.persons > 0 ? Math.round((b.helmets / b.persons) * 1000) / 10 : 0,
+      };
+    });
+
+  const byCamera = Object.entries(camAgg)
+    .map(([camera_name, info]) => ({
+      camera_name,
+      violations: info.count,
+      avg_confidence: Math.round((info.confSum / info.count) * 1000) / 10,
+    }))
+    .sort((a, b) => b.violations - a.violations);
+
+  const hydratedViolations = await hydrateViolations(client, userId, violations);
+
+  return {
+    period: validPeriod,
+    since,
+    totals: {
+      total_persons_detected: totalPersons,
+      helmet_detected: helmetDetected,
+      no_helmet_detected: noHelmetDetected,
+      total_violations: violations.length,
+      safety_compliance_percentage: compliancePct,
+    },
+    series,
+    by_camera: byCamera,
+    violations: hydratedViolations,
+  };
 }
 
-export function deleteViolation(violationId) {
-  return apiRequest(`/violations/${encodeURIComponent(violationId)}`, {
-    method: 'DELETE',
+function escapeCsvCell(value) {
+  const s = String(value ?? '');
+  return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+function buildCsvReportText(summary) {
+  const t = summary.totals;
+  const genAt = new Date().toISOString().replace('T', ' ').slice(0, 19);
+  const rows = [
+    ['VISTA AI Helmet Detection Safety Report'],
+    ['Report Period', String(summary.period || 'daily').toUpperCase()],
+    ['Generated At (UTC)', genAt],
+    [],
+    ['Summary Metric', 'Value'],
+    ['Total Persons Detected', t.total_persons_detected],
+    ['Helmet Detected', t.helmet_detected],
+    ['No Helmet Detected', t.no_helmet_detected],
+    ['Total Violations', t.total_violations],
+    ['Safety Compliance (%)', `${t.safety_compliance_percentage}%`],
+    [],
+    [
+      'Violation ID',
+      'Detected At',
+      'Camera Name',
+      'Zone',
+      'Track ID',
+      'Confidence (%)',
+      'Review Status',
+    ],
+    ...(summary.violations || []).map((v) => [
+      v.id,
+      v.detected_at,
+      v.camera_name,
+      v.zone,
+      v.track_id,
+      `${Math.round(Number(v.confidence || 0) * 1000) / 10}%`,
+      v.status,
+    ]),
+  ];
+  return rows.map((r) => r.map(escapeCsvCell).join(',')).join('\r\n');
+}
+
+function pdfAsciiSafe(text) {
+  return String(text || '')
+    .replace(/[^\x20-\x7E]/g, '?')
+    .replace(/\\/g, '\\\\')
+    .replace(/\(/g, '\\(')
+    .replace(/\)/g, '\\)');
+}
+
+function buildPdfReportBytes(summary, generatedBy) {
+  const t = summary.totals;
+  const genAt = `${new Date().toISOString().replace('T', ' ').slice(0, 19)} UTC`;
+  const lines = [
+    'VISTA - AI HELMET DETECTION SAFETY REPORT',
+    `Period: ${String(summary.period || 'daily').toUpperCase()}   |   Generated: ${genAt}`,
+    `Prepared By: ${generatedBy}`,
+    '-'.repeat(78),
+    'DETECTION & COMPLIANCE SUMMARY',
+    `  Total Persons Detected : ${t.total_persons_detected}`,
+    `  Helmet Detected        : ${t.helmet_detected}`,
+    `  No Helmet Detected     : ${t.no_helmet_detected}`,
+    `  Total Violations       : ${t.total_violations}`,
+    `  Safety Compliance Rate : ${t.safety_compliance_percentage}%`,
+    '-'.repeat(78),
+    'VIOLATION RECORDS',
+    'ID               DATE/TIME (UTC)       CAMERA               CONF    STATUS',
+  ];
+
+  if (!summary.violations?.length) {
+    lines.push('No helmet violations recorded during this period.');
+  } else {
+    summary.violations.forEach((v) => {
+      const dtShort = String(v.detected_at || '').slice(0, 19).replace('T', ' ');
+      const camShort = String(v.camera_name || '').slice(0, 18).padEnd(18, ' ');
+      const confStr = `${Math.round(Number(v.confidence || 0) * 1000) / 10}%`.padStart(6, ' ');
+      lines.push(
+        `${String(v.id || '').slice(0, 15).padEnd(15, ' ')}  ${dtShort.padEnd(19, ' ')}  ${camShort}  ${confStr}  ${v.status}`
+      );
+    });
+  }
+
+  const linesPerPage = 48;
+  const pagesLines = [];
+  for (let i = 0; i < lines.length; i += linesPerPage) {
+    pagesLines.push(lines.slice(i, i + linesPerPage));
+  }
+
+  const objects = ['', '', '<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>'];
+  const pageIds = [];
+
+  pagesLines.forEach((pLines) => {
+    const streamCmds = ['BT', '/F1 9.5 Tf', '45 750 Td', '14 TL'];
+    pLines.forEach((line, idx) => {
+      const escaped = pdfAsciiSafe(line);
+      streamCmds.push(idx === 0 ? `(${escaped}) Tj` : `T* (${escaped}) Tj`);
+    });
+    streamCmds.push('ET');
+    const streamBody = streamCmds.join('\n');
+    const contentId =
+      objects.push(`<< /Length ${streamBody.length} >>\nstream\n${streamBody}\nendstream`) ;
+    const pageId = objects.push(
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents ${contentId} 0 R >>`
+    );
+    pageIds.push(pageId);
   });
-}
 
-export function getViolationImageUrl(violationId, download = false) {
-  return `${BASE}/violations/${encodeURIComponent(violationId)}/image${download ? '?download=1' : ''}`;
-}
+  objects[0] = '<< /Type /Catalog /Pages 2 0 R >>';
+  objects[1] = `<< /Type /Pages /Kids [${pageIds.map((id) => `${id} 0 R`).join(' ')}] /Count ${pageIds.length} >>`;
 
-export function getAnalyticsSummary(period = 'daily') {
-  return apiRequest(`/analytics/summary?period=${encodeURIComponent(period)}`);
-}
+  const encoder = new TextEncoder();
+  const chunks = [];
+  let byteOffset = 0;
+  const pushStr = (str) => {
+    const bytes = encoder.encode(str);
+    chunks.push(bytes);
+    byteOffset += bytes.length;
+  };
 
-export async function downloadReportFile(format, period) {
-  const ext = format === 'pdf' ? 'pdf' : 'csv';
-  const res = await apiRequest(
-    `/reports/export/${ext}?period=${encodeURIComponent(period)}`,
-    { rawResponse: true }
+  pushStr('%PDF-1.4\n');
+  const offsets = [];
+  objects.forEach((body, idx) => {
+    offsets.push(byteOffset);
+    pushStr(`${idx + 1} 0 obj\n${body}\nendobj\n`);
+  });
+
+  const xrefPos = byteOffset;
+  pushStr(`xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`);
+  offsets.forEach((off) => {
+    pushStr(`${String(off).padStart(10, '0')} 00000 n \n`);
+  });
+  pushStr(
+    `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefPos}\n%%EOF\n`
   );
-  const blob = await res.blob();
+
+  const out = new Uint8Array(byteOffset);
+  let pos = 0;
+  chunks.forEach((c) => {
+    out.set(c, pos);
+    pos += c.length;
+  });
+  return out;
+}
+
+function triggerBlobDownload(blob, filename) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = `vista_helmet_report_${period}.${ext}`;
+  a.download = filename;
   document.body.appendChild(a);
   a.click();
   a.remove();
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export function listNotifications() {
-  return apiRequest('/notifications');
+export async function downloadStorageAsset(url, fallbackFilename = 'vista-evidence.jpg') {
+  if (!url) return;
+  try {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error('Download failed');
+    const blob = await res.blob();
+    triggerBlobDownload(blob, fallbackFilename);
+  } catch {
+    window.open(url, '_blank', 'noopener,noreferrer');
+  }
 }
 
-export function markNotificationRead(ntfId) {
-  return apiRequest(`/notifications/${encodeURIComponent(ntfId)}/read`, { method: 'POST' });
+export async function downloadReportFile(format, period) {
+  const { user } = await getAuthContext();
+  const ext = format === 'pdf' ? 'pdf' : 'csv';
+  const summary = await getAnalyticsSummary(period);
+
+  if (ext === 'pdf') {
+    const generatedBy = user.user_metadata?.full_name || user.email || 'VISTA Operator';
+    const bytes = buildPdfReportBytes(summary, generatedBy);
+    triggerBlobDownload(
+      new Blob([bytes], { type: 'application/pdf' }),
+      `vista_helmet_report_${period}.pdf`
+    );
+  } else {
+    const csvText = buildCsvReportText(summary);
+    triggerBlobDownload(
+      new Blob([csvText], { type: 'text/csv;charset=utf-8' }),
+      `vista_helmet_report_${period}.csv`
+    );
+  }
 }
 
-export function markAllNotificationsRead() {
-  return apiRequest('/notifications/read-all', { method: 'POST' });
+export async function listNotifications() {
+  const { client } = await getAuthContext();
+  const { data, error } = await client
+    .from('notifications')
+    .select('*')
+    .order('created_at', { ascending: false })
+    .limit(100);
+  if (error) throw new Error(error.message);
+  const items = data || [];
+  return {
+    items,
+    unread_count: items.filter((n) => !n.is_read).length,
+  };
 }
 
-export function deleteNotification(ntfId) {
-  return apiRequest(`/notifications/${encodeURIComponent(ntfId)}`, { method: 'DELETE' });
+export async function markNotificationRead(ntfId) {
+  const { client } = await getAuthContext();
+  const { error } = await client
+    .from('notifications')
+    .update({ is_read: true })
+    .eq('id', ntfId);
+  if (error) throw new Error(error.message);
+  return { updated: true };
 }
 
-export function getSettings() {
-  return apiRequest('/settings');
+export async function markAllNotificationsRead() {
+  const { client, userId } = await getAuthContext();
+  const { error } = await client
+    .from('notifications')
+    .update({ is_read: true })
+    .eq('user_id', userId)
+    .eq('is_read', false);
+  if (error) throw new Error(error.message);
+  return { updated: true };
 }
 
-export function updateSettings(payload) {
-  return apiRequest('/settings', {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
+export async function deleteNotification(ntfId) {
+  const { client } = await getAuthContext();
+  const { error } = await client.from('notifications').delete().eq('id', ntfId);
+  if (error) throw new Error(error.message);
+  return { deleted: true };
 }
 
-export function listRecordings() {
-  return apiRequest('/recordings');
+export async function getSettings() {
+  const { client, userId } = await getAuthContext();
+  await ensureUserWorkspace(client, userId);
+
+  const { data, error } = await client
+    .from('user_settings')
+    .select('key,value');
+  if (error) throw new Error(error.message);
+
+  const modelStatus = await getModelStatus();
+  return {
+    settings: formatSettingsFromRows(data || []),
+    model_status: modelStatus,
+  };
 }
 
-export function uploadRecording(formData) {
-  return apiRequest('/recordings/upload', {
-    method: 'POST',
-    body: formData,
-  });
+export async function updateSettings(payload) {
+  const { client, userId } = await getAuthContext();
+  await ensureUserWorkspace(client, userId);
+
+  const rows = Object.entries(payload || {})
+    .filter(([k, v]) => k in DEFAULT_SETTINGS && v !== undefined && v !== null)
+    .map(([k, v]) => ({
+      user_id: userId,
+      key: k,
+      value: typeof v === 'boolean' ? (v ? 'true' : 'false') : String(v),
+      updated_at: new Date().toISOString(),
+    }));
+
+  if (rows.length > 0) {
+    const { error } = await client
+      .from('user_settings')
+      .upsert(rows, { onConflict: 'user_id,key' });
+    if (error) throw new Error(error.message);
+  }
+
+  let modelStatus = buildOfflineModelStatus();
+  if (AI_BASE) {
+    try {
+      const res = await aiApiRequest('/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (res?.model_status) modelStatus = res.model_status;
+    } catch {
+      modelStatus = await getModelStatus();
+    }
+  }
+
+  const { data } = await client.from('user_settings').select('key,value');
+  return {
+    settings: formatSettingsFromRows(data || []),
+    model_status: modelStatus,
+  };
 }
 
-export function getRecordingVideoUrl(recordingId, download = false) {
-  return `${BASE}/recordings/${encodeURIComponent(recordingId)}/video${download ? '?download=1' : ''}`;
+export async function listRecordings() {
+  const { client } = await getAuthContext();
+  const { data, error } = await client
+    .from('recordings')
+    .select('*')
+    .order('recorded_at', { ascending: false })
+    .limit(50);
+  if (error) throw new Error(error.message);
+  const items = (data || []).map((rec) => ({
+    ...rec,
+    video_url: _localRecordingUrlCache.get(rec.id) || '',
+  }));
+  return { recordings: items };
 }
 
-export function deleteRecording(recordingId) {
-  return apiRequest(`/recordings/${encodeURIComponent(recordingId)}`, {
-    method: 'DELETE',
-  });
+export async function uploadRecording(formData) {
+  if (AI_BASE) {
+    try {
+      return await aiApiRequest('/recordings/upload', {
+        method: 'POST',
+        body: formData,
+      });
+    } catch (err) {
+      if (err.status !== 503 && !String(err.message).includes('unreachable')) {
+        throw err;
+      }
+    }
+  }
+
+  const { client, userId } = await getAuthContext();
+  const file = formData.get('video');
+  const cameraId = String(formData.get('camera_id') || 'cam_browser_default');
+  const cameraName = String(formData.get('camera_name') || 'Primary Webcam');
+  const zone = String(formData.get('zone') || 'Local Workstation');
+  const durationSeconds = Number(formData.get('duration_seconds') || 60);
+  const personsDetected = Number(formData.get('persons_detected') || 0);
+  const helmetsDetected = Number(formData.get('helmets_detected') || 0);
+  const violationsCount = Number(formData.get('violations_count') || 0);
+  const videoFile = `rec_${Date.now()}.webm`;
+
+  const { data, error } = await client
+    .from('recordings')
+    .insert({
+      user_id: userId,
+      camera_id: cameraId,
+      camera_name: cameraName,
+      zone,
+      duration_seconds: durationSeconds,
+      persons_detected: personsDetected,
+      helmets_detected: helmetsDetected,
+      violations_count: violationsCount,
+      video_file: videoFile,
+    })
+    .select('*')
+    .single();
+  if (error) throw new Error(error.message);
+
+  if (file instanceof Blob) {
+    const objUrl = URL.createObjectURL(file);
+    _localRecordingUrlCache.set(data.id, objUrl);
+  }
+
+  return {
+    recording: {
+      ...data,
+      video_url: _localRecordingUrlCache.get(data.id) || '',
+    },
+  };
 }
 
-export function listPhotos() {
-  return apiRequest('/photos');
+export function getRecordingVideoUrl(recordingOrId, download = false) {
+  if (recordingOrId && typeof recordingOrId === 'object') {
+    if (recordingOrId.video_url) return recordingOrId.video_url;
+    const localUrl = _localRecordingUrlCache.get(recordingOrId.id);
+    if (localUrl) return localUrl;
+    return AI_BASE
+      ? `${AI_BASE}/recordings/${encodeURIComponent(recordingOrId.id)}/video${
+          download ? '?download=1' : ''
+        }`
+      : '';
+  }
+
+  const id = String(recordingOrId || '');
+  const localUrl = _localRecordingUrlCache.get(id);
+  if (localUrl) return localUrl;
+  return AI_BASE
+    ? `${AI_BASE}/recordings/${encodeURIComponent(id)}/video${download ? '?download=1' : ''}`
+    : '';
 }
 
-export function capturePhoto(payload) {
-  return apiRequest('/photos/capture', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
+export async function deleteRecording(recordingId) {
+  const { client } = await getAuthContext();
+  const { error } = await client.from('recordings').delete().eq('id', recordingId);
+  if (error) throw new Error(error.message);
+
+  const localUrl = _localRecordingUrlCache.get(recordingId);
+  if (localUrl) {
+    URL.revokeObjectURL(localUrl);
+    _localRecordingUrlCache.delete(recordingId);
+  }
+  return { deleted: true };
 }
 
-export function getPhotoImageUrl(photoId, download = false) {
-  return `${BASE}/photos/${encodeURIComponent(photoId)}/image${download ? '?download=1' : ''}`;
+export async function listPhotos() {
+  const { client, userId } = await getAuthContext();
+  const { data, error } = await client
+    .from('photos')
+    .select('*')
+    .order('captured_at', { ascending: false })
+    .limit(60);
+  if (error) throw new Error(error.message);
+
+  const hydrated = await hydratePhotos(client, userId, data || []);
+  return { photos: hydrated };
 }
 
-export function deletePhoto(photoId) {
-  return apiRequest(`/photos/${encodeURIComponent(photoId)}`, {
-    method: 'DELETE',
-  });
+function base64DataUrlToJpegBlob(dataUrl) {
+  const rawB64 = String(dataUrl || '').includes(',')
+    ? String(dataUrl).split(',', 2)[1]
+    : String(dataUrl || '');
+  const binaryStr = atob(rawB64);
+  const bytes = new Uint8Array(binaryStr.length);
+  for (let i = 0; i < binaryStr.length; i += 1) {
+    bytes[i] = binaryStr.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: 'image/jpeg' });
+}
+
+export async function capturePhoto(payload) {
+  if (AI_BASE) {
+    try {
+      const res = await aiApiRequest('/photos/capture', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (res?.photo) {
+        const { client, userId } = await getAuthContext();
+        const [hydrated] = await hydratePhotos(client, userId, [res.photo]);
+        return { ...res, photo: hydrated || res.photo };
+      }
+      return res;
+    } catch (err) {
+      // Fall back to direct Supabase Storage upload if AI backend is offline or unreachable
+      if (err.status && err.status !== 503 && err.status !== 502 && err.status !== 404) {
+        throw err;
+      }
+    }
+  }
+
+  const { client, userId } = await getAuthContext();
+  const blob = base64DataUrlToJpegBlob(payload.image_base64);
+  if (!blob.size) {
+    throw new Error('Captured photo frame is empty.');
+  }
+
+  const stamp = new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14);
+  const rand = Math.random().toString(36).slice(2, 8);
+  const filename = `photo_${stamp}_${rand}.jpg`;
+  const storagePath = `${userId}/photos/${filename}`;
+
+  const { error: uploadErr } = await client.storage
+    .from(STORAGE_BUCKET)
+    .upload(storagePath, blob, {
+      contentType: 'image/jpeg',
+      upsert: false,
+    });
+  if (uploadErr) {
+    throw new Error(uploadErr.message || 'Failed to upload photo to Supabase Storage.');
+  }
+
+  const { data: inserted, error: dbErr } = await client
+    .from('photos')
+    .insert({
+      user_id: userId,
+      camera_id: payload.camera_id || 'cam_browser_default',
+      camera_name: payload.camera_name || 'Primary Webcam',
+      zone: payload.zone || 'Local Workstation',
+      persons_detected: 0,
+      helmets_detected: 0,
+      no_helmets_detected: 0,
+      image_file: filename,
+      storage_path: storagePath,
+    })
+    .select('*')
+    .single();
+  if (dbErr) {
+    await client.storage.from(STORAGE_BUCKET).remove([storagePath]).catch(() => {});
+    throw new Error(dbErr.message || 'Failed to save photo record.');
+  }
+
+  const [hydrated] = await hydratePhotos(client, userId, [inserted]);
+  return {
+    photo: hydrated || inserted,
+    detection: {
+      persons: 0,
+      helmets: 0,
+      no_helmets: 0,
+      inference_ms: 0,
+      detections: [],
+    },
+  };
+}
+
+export function getPhotoImageUrl(photoOrId, download = false) {
+  if (photoOrId && typeof photoOrId === 'object') {
+    const cacheUrl = download
+      ? photoOrId.download_url || _signedDownloadCache.get(`photo:${photoOrId.id}`)
+      : photoOrId.image_url || _signedViewCache.get(`photo:${photoOrId.id}`);
+    if (cacheUrl) return cacheUrl;
+    if (AI_BASE) {
+      return `${AI_BASE}/photos/${encodeURIComponent(photoOrId.id)}/image${
+        download ? '?download=1' : ''
+      }`;
+    }
+    return '';
+  }
+
+  const id = String(photoOrId || '');
+  const cached = download
+    ? _signedDownloadCache.get(`photo:${id}`) || _signedViewCache.get(`photo:${id}`)
+    : _signedViewCache.get(`photo:${id}`);
+  if (cached) return cached;
+  return AI_BASE
+    ? `${AI_BASE}/photos/${encodeURIComponent(id)}/image${download ? '?download=1' : ''}`
+    : '';
+}
+
+export async function deletePhoto(photoId) {
+  const { client, userId } = await getAuthContext();
+  const { data: row } = await client
+    .from('photos')
+    .select('storage_path,image_file')
+    .eq('id', photoId)
+    .maybeSingle();
+
+  const { error } = await client.from('photos').delete().eq('id', photoId);
+  if (error) throw new Error(error.message);
+
+  const storagePath =
+    row?.storage_path ||
+    (row?.image_file ? `${userId}/photos/${row.image_file.split('/').pop()}` : '');
+  if (storagePath) {
+    await client.storage.from(STORAGE_BUCKET).remove([storagePath]).catch(() => {});
+  }
+
+  _signedViewCache.delete(`photo:${photoId}`);
+  _signedDownloadCache.delete(`photo:${photoId}`);
+  return { deleted: true };
 }
 
 /**

@@ -13,6 +13,7 @@ import {
   updateViolationStatus,
   deleteViolation,
   getViolationImageUrl,
+  downloadStorageAsset,
   formatDateTime,
 } from '../../services/dashboardApi';
 
@@ -181,7 +182,7 @@ export default function ViolationHistoryView({
                   <tr key={v.id}>
                     <td>
                       <img
-                        src={getViolationImageUrl(v.id)}
+                        src={getViolationImageUrl(v)}
                         alt={`Evidence ${v.id}`}
                         className="table-thumb"
                         onClick={() => onInspectViolation(v)}
@@ -231,14 +232,19 @@ export default function ViolationHistoryView({
                         >
                           <XCircle size={14} />
                         </button>
-                        <a
-                          href={getViolationImageUrl(v.id, true)}
+                        <button
+                          type="button"
                           className="icon-btn"
                           title="Download Screenshot"
-                          download
+                          onClick={() =>
+                            downloadStorageAsset(
+                              getViolationImageUrl(v, true),
+                              v.screenshot_file || `violation-${v.id}.jpg`
+                            )
+                          }
                         >
                           <Download size={14} />
-                        </a>
+                        </button>
                         <button
                           type="button"
                           className="icon-btn icon-btn--red"
