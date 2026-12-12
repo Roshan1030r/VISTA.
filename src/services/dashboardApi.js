@@ -1,5 +1,10 @@
 import { supabase } from '../lib/supabaseClient';
 import { getSupabaseAccessToken, requireSupabase } from './authApi';
+import {
+  ensureBrowserVisionReady,
+  renderAnnotatedJpegBlob,
+  runBrowserFrameAnalysis,
+} from '../lib/browserVisionEngine';
 
 const STORAGE_BUCKET = 'vista-photos';
 
@@ -37,21 +42,48 @@ const _seededUsers = new Set();
 const _signedViewCache = new Map();
 const _signedDownloadCache = new Map();
 const _localRecordingUrlCache = new Map();
+let _cachedSettings = { ...DEFAULT_SETTINGS };
+let _aiServerReachable = null;
 
-function buildOfflineModelStatus() {
+function buildBrowserModelStatus(settings = _cachedSettings) {
+  const mode = String(settings?.detection_mode || 'auto');
+  const configuredPath = String(
+    settings?.model_path || DEFAULT_SETTINGS.model_path
+  );
+
+  if (mode === 'yolo_strict') {
+    return {
+      ready: false,
+      status: 'strict_yolo_offline',
+      yolo_status: 'offline',
+      detection_mode: mode,
+      active_engine: 'none',
+      configured_path: configuredPath,
+      loaded_path: '',
+      classes: [],
+      error_detail:
+        'Strict Trained YOLO (.pt) Only mode is selected, which requires a running Python FastAPI AI backend. Switch Detection Engine Mode to Auto in Settings to use in-browser MediaPipe AI Vision.',
+      setup_instructions: [
+        'In Settings -> Detection Engine Mode, choose Auto to activate MediaPipe Browser Vision on Vercel immediately.',
+        'Or run the Python FastAPI backend (`npm run backend`) locally / deploy backend/ and set VITE_API_BASE_URL for custom .pt YOLO weights.',
+      ],
+    };
+  }
+
   return {
-    ready: false,
-    status: 'cloud_frontend',
-    active_engine: 'none',
-    yolo_status: 'offline',
-    loaded_path: null,
-    classes: [],
-    error_detail:
-      'Live YOLO/OpenCV inference requires the Python FastAPI AI server (set VITE_API_BASE_URL or run backend locally). Supabase Auth, Postgres records, and Photo Capture to Supabase Storage are active.',
+    ready: true,
+    status: 'browser_vision_active',
+    yolo_status: 'browser_mediapipe',
+    detection_mode: mode,
+    active_engine: 'browser_mediapipe',
+    configured_path: configuredPath,
+    loaded_path: 'MediaPipe BlazeFace + EfficientDet (In-Browser)',
+    classes: ['Helmet Detected', 'No Helmet Detected'],
+    error_detail: '',
     setup_instructions: [
-      'Supabase Auth, Postgres telemetry/violations/settings, and Photo Capture to Supabase Storage work directly in this web app.',
-      'To enable live YOLO bounding-box detection on Vercel, host backend/ on a Python server and configure VITE_API_BASE_URL.',
-      'For local testing, run `npm run backend` alongside `npm run dev`.',
+      'Active Vision Engine: MediaPipe Face + Person real-time detection running directly in your browser.',
+      'Detected events, violation screenshots, and captured photos save directly to your Supabase Postgres database and vista-photos storage.',
+      'To use custom trained Ultralytics .pt YOLO weights instead, run the Python backend and set VITE_API_BASE_URL.',
     ],
   };
 }
@@ -348,26 +380,52 @@ export async function getOverview() {
 }
 
 export async function getModelStatus() {
-  if (!AI_BASE) return buildOfflineModelStatus();
-  try {
-    return await aiApiRequest('/detection/model-status');
-  } catch {
-    return buildOfflineModelStatus();
+  if (AI_BASE && _aiServerReachable !== false) {
+    try {
+      const res = await aiApiRequest('/detection/model-status');
+      _aiServerReachable = true;
+      return res;
+    } catch {
+      _aiServerReachable = false;
+    }
   }
+
+  try {
+    const { client, userId } = await getAuthContext();
+    await ensureUserWorkspace(client, userId);
+    const { data } = await client.from('user_settings').select('key,value');
+    _cachedSettings = formatSettingsFromRows(data || []);
+  } catch {
+    // Keep cached settings if auth isn't ready yet
+  }
+
+  const statusObj = buildBrowserModelStatus(_cachedSettings);
+  if (statusObj.ready && typeof window !== 'undefined') {
+    ensureBrowserVisionReady().catch(() => {});
+  }
+  return statusObj;
 }
 
 export async function reloadModel() {
-  if (!AI_BASE) {
-    return buildOfflineModelStatus();
+  _aiServerReachable = null;
+  if (AI_BASE) {
+    try {
+      const res = await aiApiRequest('/detection/model/reload', { method: 'POST' });
+      _aiServerReachable = true;
+      return res;
+    } catch {
+      _aiServerReachable = false;
+    }
   }
-  return aiApiRequest('/detection/model/reload', { method: 'POST' });
+  await ensureBrowserVisionReady();
+  return buildBrowserModelStatus(_cachedSettings);
 }
 
 export function uploadModelWeights(file) {
-  if (!AI_BASE) {
+  if (!AI_BASE || _aiServerReachable === false) {
     return Promise.reject(
       new Error(
-        'Uploading .pt YOLO weights requires a running Python FastAPI AI backend (VITE_API_BASE_URL or localhost backend).'
+        'Custom .pt YOLO weights upload requires the Python FastAPI AI server (VITE_API_BASE_URL or localhost backend). In-browser MediaPipe Vision is already active.'
       )
     );
   }
@@ -379,12 +437,188 @@ export function uploadModelWeights(file) {
   });
 }
 
-export function detectFrame(payload) {
-  return aiApiRequest('/detection/frame', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
+async function getCachedSettings(client, userId) {
+  if (_cachedSettings && _seededUsers.has(userId)) {
+    return _cachedSettings;
+  }
+  await ensureUserWorkspace(client, userId);
+  const { data } = await client.from('user_settings').select('key,value');
+  _cachedSettings = formatSettingsFromRows(data || []);
+  return _cachedSettings;
+}
+
+function serializeFramePayload(payload) {
+  let imageBase64 = payload?.image_base64 || '';
+  if (!imageBase64 && payload?.source_canvas) {
+    imageBase64 = payload.source_canvas.toDataURL('image/jpeg', 0.78);
+  }
+  return {
+    camera_id: payload?.camera_id || 'cam_browser_default',
+    camera_name: payload?.camera_name || 'Primary Webcam',
+    zone: payload?.zone || 'Local Workstation',
+    image_base64: imageBase64,
+  };
+}
+
+export async function detectFrame(payload) {
+  if (AI_BASE && _aiServerReachable !== false) {
+    try {
+      const res = await aiApiRequest('/detection/frame', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(serializeFramePayload(payload)),
+      });
+      _aiServerReachable = true;
+      return res;
+    } catch (err) {
+      const msg = String(err?.message || '').toLowerCase();
+      if (
+        err?.status &&
+        err.status !== 503 &&
+        err.status !== 502 &&
+        err.status !== 404 &&
+        !msg.includes('unreachable') &&
+        !msg.includes('failed to fetch')
+      ) {
+        throw err;
+      }
+      _aiServerReachable = false;
+    }
+  }
+
+  const { client, userId } = await getAuthContext();
+  const settings = await getCachedSettings(client, userId);
+  if (settings.detection_mode === 'yolo_strict') {
+    const modelStatus = buildBrowserModelStatus(settings);
+    return {
+      ready: false,
+      model_status: modelStatus,
+      detections: [],
+      persons: 0,
+      helmets: 0,
+      no_helmets: 0,
+      inference_ms: 0,
+      new_violations: [],
+      new_notifications: [],
+    };
+  }
+
+  const analysis = await runBrowserFrameAnalysis(payload, settings, userId);
+
+  if (analysis.newEventTracks.length > 0) {
+    const evHelmets = analysis.newEventTracks.filter((d) => !d.is_violation).length;
+    const evNoHelmets = analysis.newEventTracks.filter((d) => d.is_violation).length;
+    const avgConf =
+      analysis.newEventTracks.reduce((acc, d) => acc + Number(d.confidence || 0), 0) /
+      analysis.newEventTracks.length;
+    await client
+      .from('detection_events')
+      .insert({
+        user_id: userId,
+        camera_id: payload?.camera_id || 'cam_browser_default',
+        camera_name: payload?.camera_name || 'Primary Webcam',
+        persons_count: analysis.newEventTracks.length,
+        helmet_count: evHelmets,
+        no_helmet_count: evNoHelmets,
+        avg_confidence: Math.round(avgConf * 10000) / 10000,
+      })
+      .then(() => {})
+      .catch(() => {});
+  }
+
+  const confirmFrames = Math.max(1, Number(settings.confirm_frames ?? 2));
+  const cooldownSeconds = Math.max(5, Number(settings.cooldown_seconds ?? 30));
+  const rawViolations = [];
+  const newNotifications = [];
+
+  for (const det of analysis.detections) {
+    if (!det.is_violation || (det.consecutive_violation || 0) < confirmFrames) {
+      continue;
+    }
+    const box = { x1: det.x1, y1: det.y1, x2: det.x2, y2: det.y2 };
+    if (!analysis.tracker.canTriggerViolation(det.track_id, box, analysis.nowSec, cooldownSeconds)) {
+      continue;
+    }
+
+    // Reserve cooldown immediately before async Storage/Postgres writes to prevent duplicates
+    analysis.tracker.markViolationLogged(det.track_id, box, analysis.nowSec);
+
+    try {
+      const stamp = new Date().toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+      const camName = payload?.camera_name || 'Primary Webcam';
+      const camZone = payload?.zone || 'Local Workstation';
+      const banner = `VISTA EVIDENCE | ${camName} | ${stamp}`;
+      const jpgBlob = await renderAnnotatedJpegBlob(
+        analysis.sourceCanvas,
+        analysis.detections,
+        banner,
+        0.92
+      );
+      const fname = `evidence_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.jpg`;
+      const storagePath = `${userId}/evidence/${fname}`;
+
+      const { error: uploadErr } = await client.storage
+        .from(STORAGE_BUCKET)
+        .upload(storagePath, jpgBlob, {
+          contentType: 'image/jpeg',
+          upsert: false,
+        });
+      if (uploadErr) continue;
+
+      const { data: vioRow, error: vioErr } = await client
+        .from('violations')
+        .insert({
+          user_id: userId,
+          camera_id: payload?.camera_id || 'cam_browser_default',
+          camera_name: camName,
+          zone: camZone,
+          track_id: det.track_id,
+          confidence: Math.round(Number(det.confidence || 0) * 10000) / 10000,
+          screenshot_file: fname,
+          storage_path: storagePath,
+          status: 'unreviewed',
+        })
+        .select('*')
+        .single();
+      if (vioErr || !vioRow) continue;
+
+      rawViolations.push(vioRow);
+
+      if (settings.notifications_enabled) {
+        const { data: ntfRow } = await client
+          .from('notifications')
+          .insert({
+            user_id: userId,
+            violation_id: vioRow.id,
+            camera_name: camName,
+            title: 'No Helmet Detected',
+            message: `Person (${det.track_id}) detected without a helmet on ${camName} (${Number(
+              det.confidence_pct || 0
+            ).toFixed(1)}% confidence).`,
+            severity: 'critical',
+            is_read: false,
+          })
+          .select('*')
+          .single();
+        if (ntfRow) newNotifications.push(ntfRow);
+      }
+    } catch {
+      // Ignore transient evidence write error so live stream stays responsive
+    }
+  }
+
+  const hydratedViolations = await hydrateViolations(client, userId, rawViolations);
+  return {
+    ready: true,
+    active_engine: 'browser_mediapipe',
+    detections: analysis.detections,
+    persons: analysis.persons,
+    helmets: analysis.helmets,
+    no_helmets: analysis.no_helmets,
+    inference_ms: analysis.inference_ms,
+    new_violations: hydratedViolations,
+    new_notifications: newNotifications,
+  };
 }
 
 export async function listCameras() {
@@ -967,9 +1201,10 @@ export async function getSettings() {
     .select('key,value');
   if (error) throw new Error(error.message);
 
+  _cachedSettings = formatSettingsFromRows(data || []);
   const modelStatus = await getModelStatus();
   return {
-    settings: formatSettingsFromRows(data || []),
+    settings: _cachedSettings,
     model_status: modelStatus,
   };
 }
@@ -994,8 +1229,11 @@ export async function updateSettings(payload) {
     if (error) throw new Error(error.message);
   }
 
-  let modelStatus = buildOfflineModelStatus();
-  if (AI_BASE) {
+  const { data } = await client.from('user_settings').select('key,value');
+  _cachedSettings = formatSettingsFromRows(data || []);
+
+  let modelStatus = null;
+  if (AI_BASE && _aiServerReachable !== false) {
     try {
       const res = await aiApiRequest('/settings', {
         method: 'PUT',
@@ -1004,13 +1242,15 @@ export async function updateSettings(payload) {
       });
       if (res?.model_status) modelStatus = res.model_status;
     } catch {
-      modelStatus = await getModelStatus();
+      _aiServerReachable = false;
     }
   }
+  if (!modelStatus) {
+    modelStatus = buildBrowserModelStatus(_cachedSettings);
+  }
 
-  const { data } = await client.from('user_settings').select('key,value');
   return {
-    settings: formatSettingsFromRows(data || []),
+    settings: _cachedSettings,
     model_status: modelStatus,
   };
 }
@@ -1144,13 +1384,14 @@ function base64DataUrlToJpegBlob(dataUrl) {
 }
 
 export async function capturePhoto(payload) {
-  if (AI_BASE) {
+  if (AI_BASE && _aiServerReachable !== false) {
     try {
       const res = await aiApiRequest('/photos/capture', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(serializeFramePayload(payload)),
       });
+      _aiServerReachable = true;
       if (res?.photo) {
         const { client, userId } = await getAuthContext();
         const [hydrated] = await hydratePhotos(client, userId, [res.photo]);
@@ -1158,15 +1399,55 @@ export async function capturePhoto(payload) {
       }
       return res;
     } catch (err) {
-      // Fall back to direct Supabase Storage upload if AI backend is offline or unreachable
-      if (err.status && err.status !== 503 && err.status !== 502 && err.status !== 404) {
+      const msg = String(err?.message || '').toLowerCase();
+      if (
+        err?.status &&
+        err.status !== 503 &&
+        err.status !== 502 &&
+        err.status !== 404 &&
+        !msg.includes('unreachable') &&
+        !msg.includes('failed to fetch')
+      ) {
         throw err;
       }
+      _aiServerReachable = false;
     }
   }
 
   const { client, userId } = await getAuthContext();
-  const blob = base64DataUrlToJpegBlob(payload.image_base64);
+  const settings = await getCachedSettings(client, userId);
+
+  let personsDetected = 0;
+  let helmetsDetected = 0;
+  let noHelmetsDetected = 0;
+  let inferenceMs = 0;
+  let detections = [];
+  let blob = null;
+
+  try {
+    if (settings.detection_mode !== 'yolo_strict') {
+      const analysis = await runBrowserFrameAnalysis(payload, settings, userId);
+      detections = analysis.detections;
+      personsDetected = analysis.persons;
+      helmetsDetected = analysis.helmets;
+      noHelmetsDetected = analysis.no_helmets;
+      inferenceMs = analysis.inference_ms;
+
+      const stamp = new Date().toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+      const camName = payload?.camera_name || 'Primary Webcam';
+      const camZone = payload?.zone || 'Local Workstation';
+      const banner = `VISTA PHOTO | ${camName} (${camZone}) | ${stamp}`;
+      blob = await renderAnnotatedJpegBlob(analysis.sourceCanvas, detections, banner, 0.94);
+    }
+  } catch {
+    blob = null;
+  }
+
+  if (!blob) {
+    blob = base64DataUrlToJpegBlob(
+      payload?.image_base64 || payload?.source_canvas?.toDataURL('image/jpeg', 0.9)
+    );
+  }
   if (!blob.size) {
     throw new Error('Captured photo frame is empty.');
   }
@@ -1193,9 +1474,9 @@ export async function capturePhoto(payload) {
       camera_id: payload.camera_id || 'cam_browser_default',
       camera_name: payload.camera_name || 'Primary Webcam',
       zone: payload.zone || 'Local Workstation',
-      persons_detected: 0,
-      helmets_detected: 0,
-      no_helmets_detected: 0,
+      persons_detected: personsDetected,
+      helmets_detected: helmetsDetected,
+      no_helmets_detected: noHelmetsDetected,
       image_file: filename,
       storage_path: storagePath,
     })
@@ -1210,11 +1491,11 @@ export async function capturePhoto(payload) {
   return {
     photo: hydrated || inserted,
     detection: {
-      persons: 0,
-      helmets: 0,
-      no_helmets: 0,
-      inference_ms: 0,
-      detections: [],
+      persons: personsDetected,
+      helmets: helmetsDetected,
+      no_helmets: noHelmetsDetected,
+      inference_ms: inferenceMs,
+      detections,
     },
   };
 }

@@ -526,22 +526,27 @@ export default function LiveDetectionView({
       capCanvas.height = Math.round(vh * scale);
       const ctx = capCanvas.getContext('2d');
       ctx.drawImage(video, 0, 0, capCanvas.width, capCanvas.height);
-      const dataUrl = capCanvas.toDataURL('image/jpeg', 0.78);
-
-      const payload = {
-        camera_id: selectedCamera.id,
-        camera_name: selectedCamera.name,
-        zone: selectedCamera.zone || 'Workspace',
-        image_base64: dataUrl,
-      };
 
       inFlightRef.current = true;
       const ws = wsRef.current;
       if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify(payload));
+        const dataUrl = capCanvas.toDataURL('image/jpeg', 0.78);
+        ws.send(
+          JSON.stringify({
+            camera_id: selectedCamera.id,
+            camera_name: selectedCamera.name,
+            zone: selectedCamera.zone || 'Workspace',
+            image_base64: dataUrl,
+          })
+        );
       } else {
         try {
-          const res = await detectFrame(payload);
+          const res = await detectFrame({
+            camera_id: selectedCamera.id,
+            camera_name: selectedCamera.name,
+            zone: selectedCamera.zone || 'Workspace',
+            source_canvas: capCanvas,
+          });
           handleInferenceResponse(res);
         } catch (err) {
           setCamError(err.message || 'Inference request failed.');
@@ -875,12 +880,11 @@ export default function LiveDetectionView({
       const ctx = snapCanvas.getContext('2d');
       ctx.drawImage(media, 0, 0, snapCanvas.width, snapCanvas.height);
 
-      const dataUrl = snapCanvas.toDataURL('image/jpeg', 0.9);
       const res = await capturePhoto({
         camera_id: selectedCamera.id,
         camera_name: selectedCamera.name,
         zone: selectedCamera.zone || 'Workspace',
-        image_base64: dataUrl,
+        source_canvas: snapCanvas,
       });
 
       await fetchPhotos();
@@ -1086,8 +1090,8 @@ export default function LiveDetectionView({
               <Cpu size={20} color="#f59e0b" />
               <div>
                 <h3 className="model-setup-card__title">
-                  {modelStatus.status === 'cloud_frontend'
-                    ? 'AI Vision Server Offline (Browser Webcam & Photo Storage Active)'
+                  {modelStatus.status === 'strict_yolo_offline'
+                    ? 'Strict YOLO (.pt) Mode Active — Switch to Auto or Connect Python Backend'
                     : `Trained YOLO Helmet Model Weights Required (${modelStatus.status})`}
                 </h3>
                 <p className="model-setup-card__err">{modelStatus.error_detail}</p>
@@ -1175,9 +1179,11 @@ export default function LiveDetectionView({
                 Engine:{' '}
                 {modelStatus?.active_engine === 'yolo'
                   ? 'YOLO Ready'
-                  : modelStatus?.active_engine === 'opencv_random_demo'
-                    ? 'OpenCV Vision'
-                    : 'Not Loaded'}
+                  : modelStatus?.active_engine === 'browser_mediapipe'
+                    ? 'MediaPipe Vision'
+                    : modelStatus?.active_engine === 'opencv_random_demo'
+                      ? 'OpenCV Vision'
+                      : 'Not Loaded'}
               </span>
             </div>
           </div>

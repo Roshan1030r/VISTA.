@@ -280,7 +280,8 @@ export default function DashboardPage({ user, onLogout }) {
               className={`dash-model-chip ${
                 modelStatus?.active_engine === 'yolo'
                   ? 'is-ready'
-                  : modelStatus?.active_engine === 'opencv_random_demo'
+                  : modelStatus?.active_engine === 'opencv_random_demo' ||
+                      modelStatus?.active_engine === 'browser_mediapipe'
                     ? 'is-vision'
                     : 'is-missing'
               }`}
@@ -290,7 +291,8 @@ export default function DashboardPage({ user, onLogout }) {
               <span>
                 {modelStatus?.active_engine === 'yolo'
                   ? 'YOLO Model Ready'
-                  : modelStatus?.active_engine === 'opencv_random_demo'
+                  : modelStatus?.active_engine === 'opencv_random_demo' ||
+                      modelStatus?.active_engine === 'browser_mediapipe'
                     ? 'AI Vision Active'
                     : 'Model Setup Needed'}
               </span>

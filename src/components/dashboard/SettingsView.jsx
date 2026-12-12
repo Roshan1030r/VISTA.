@@ -140,7 +140,8 @@ export default function SettingsView({
               className={`cam-status-pill ${
                 modelStatus?.active_engine === 'yolo'
                   ? 'cam-status-pill--detecting'
-                  : modelStatus?.active_engine === 'opencv_random_demo'
+                  : modelStatus?.active_engine === 'opencv_random_demo' ||
+                      modelStatus?.active_engine === 'browser_mediapipe'
                     ? 'cam-status-pill--connected'
                     : 'cam-status-pill--error'
               }`}
@@ -148,7 +149,8 @@ export default function SettingsView({
               <span className="cam-status-dot" />
               {modelStatus?.active_engine === 'yolo'
                 ? 'YOLO Model Ready'
-                : modelStatus?.active_engine === 'opencv_random_demo'
+                : modelStatus?.active_engine === 'opencv_random_demo' ||
+                    modelStatus?.active_engine === 'browser_mediapipe'
                   ? 'Vision Engine Active'
                   : modelStatus?.status || 'Unavailable'}
             </span>
@@ -160,9 +162,11 @@ export default function SettingsView({
               <span className="detail-v detail-v--mono">
                 {modelStatus?.active_engine === 'yolo'
                   ? 'Trained Ultralytics YOLO'
-                  : modelStatus?.active_engine === 'opencv_random_demo'
-                    ? 'OpenCV Head Tracking Engine'
-                    : 'None (Strict YOLO Waiting for Weights)'}
+                  : modelStatus?.active_engine === 'browser_mediapipe'
+                    ? 'MediaPipe Browser Vision (Face + Person)'
+                    : modelStatus?.active_engine === 'opencv_random_demo'
+                      ? 'OpenCV Head Tracking Engine'
+                      : 'None (Strict YOLO Waiting for Weights)'}
               </span>
             </div>
             <div>
@@ -184,7 +188,8 @@ export default function SettingsView({
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: '#7dd3fc', fontWeight: 600 }}>
                 <Cpu size={16} />
                 <span>
-                  {modelStatus?.active_engine === 'opencv_random_demo'
+                  {modelStatus?.active_engine === 'opencv_random_demo' ||
+                  modelStatus?.active_engine === 'browser_mediapipe'
                     ? 'Active Vision Engine — Optional .pt Model Setup'
                     : 'Setup Instructions'}
                 </span>
@@ -282,10 +287,10 @@ export default function SettingsView({
               onChange={(e) => setForm({ ...form, detection_mode: e.target.value })}
             >
               <option value="auto">
-                Auto (Trained YOLO if available, else OpenCV Vision)
+                Auto (Trained YOLO if connected, else Browser MediaPipe / OpenCV Vision)
               </option>
               <option value="random_demo">
-                OpenCV Head Tracking Engine
+                Browser MediaPipe / OpenCV Tracking Engine
               </option>
               <option value="yolo_strict">
                 Strict Trained YOLO (.pt) Only

@@ -94,8 +94,8 @@ export default function OverviewView({
             <Cpu size={20} className="dash-banner__icon" />
             <div>
               <div className="dash-banner__title">
-                {modelStatus.status === 'cloud_frontend'
-                  ? 'AI Inference Server Disconnected (Supabase Database & Photo Storage Active)'
+                {modelStatus.status === 'strict_yolo_offline'
+                  ? 'Strict YOLO (.pt) Mode Active — Switch to Auto or Connect Python AI Server'
                   : `YOLO Helmet Model Weights Required (${modelStatus.status.toUpperCase()})`}
               </div>
               <p className="dash-banner__text">{modelStatus.error_detail}</p>
