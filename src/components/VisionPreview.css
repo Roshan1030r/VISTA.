@@ -149,6 +149,14 @@
   border: 1px solid rgba(252, 165, 165, 0.75);
 }
 
+.vision-badge--uncertain {
+  top: 8%;
+  right: 8%;
+  background: rgba(217, 119, 6, 0.9);
+  color: #ffffff;
+  border: 1px solid rgba(252, 211, 77, 0.75);
+}
+
 /* Dark translucent telemetry overlay strip */
 .vision-card__hud {
   display: grid;
@@ -194,6 +202,10 @@
 
 .vision-hud__val--alert {
   color: #f87171;
+}
+
+.vision-hud__val--uncertain {
+  color: #fbbf24;
 }
 
 .vision-card__controls {
@@ -245,6 +257,12 @@
   color: #fee2e2;
   background: rgba(239, 68, 68, 0.24);
   border-color: rgba(248, 113, 113, 0.65);
+}
+
+.vision-preset-btn--uncertain-active {
+  color: #fef3c7;
+  background: rgba(245, 158, 11, 0.24);
+  border-color: rgba(251, 191, 36, 0.65);
 }
 
 @media (max-width: 640px) {

@@ -114,10 +114,12 @@ class FrameDetectionRequest(BaseModel):
     camera_name: str = Field(..., min_length=1, max_length=80)
     zone: str = Field(default="Workspace", max_length=80)
     image_base64: str = Field(..., min_length=20)
+    hint_count: Optional[int] = Field(default=0, ge=0, le=50)
+    confidence_threshold: Optional[float] = Field(default=None, ge=0.1, le=0.95)
 
 
 class SettingsUpdateRequest(BaseModel):
-    detection_mode: Optional[Literal["auto", "yolo_strict", "random_demo"]] = None
+    detection_mode: Optional[Literal["auto", "gemini_vision", "yolo_strict", "random_demo"]] = None
     model_path: Optional[str] = Field(default=None, min_length=1, max_length=260)
     confidence_threshold: Optional[float] = Field(default=None, ge=0.1, le=0.95)
     cooldown_seconds: Optional[int] = Field(default=None, ge=1, le=600)

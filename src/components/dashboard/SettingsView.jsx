@@ -138,10 +138,11 @@ export default function SettingsView({
             </div>
             <span
               className={`cam-status-pill ${
-                modelStatus?.active_engine === 'yolo'
+                modelStatus?.active_engine === 'yolo' ||
+                modelStatus?.active_engine === 'gemini_vision'
                   ? 'cam-status-pill--detecting'
-                  : modelStatus?.active_engine === 'opencv_random_demo' ||
-                      modelStatus?.active_engine === 'browser_mediapipe'
+                  : modelStatus?.active_engine === 'browser_mediapipe' ||
+                      modelStatus?.active_engine === 'opencv_uncertain'
                     ? 'cam-status-pill--connected'
                     : 'cam-status-pill--error'
               }`}
@@ -149,10 +150,12 @@ export default function SettingsView({
               <span className="cam-status-dot" />
               {modelStatus?.active_engine === 'yolo'
                 ? 'YOLO Model Ready'
-                : modelStatus?.active_engine === 'opencv_random_demo' ||
-                    modelStatus?.active_engine === 'browser_mediapipe'
-                  ? 'Vision Engine Active'
-                  : modelStatus?.status || 'Unavailable'}
+                : modelStatus?.active_engine === 'gemini_vision'
+                  ? 'Gemini Vision Ready'
+                  : modelStatus?.active_engine === 'browser_mediapipe' ||
+                      modelStatus?.active_engine === 'opencv_uncertain'
+                    ? 'Awaiting GEMINI_API_KEY'
+                    : modelStatus?.status || 'Unavailable'}
             </span>
           </div>
 
@@ -162,11 +165,21 @@ export default function SettingsView({
               <span className="detail-v detail-v--mono">
                 {modelStatus?.active_engine === 'yolo'
                   ? 'Trained Ultralytics YOLO'
-                  : modelStatus?.active_engine === 'browser_mediapipe'
-                    ? 'MediaPipe Browser Vision (Face + Person)'
-                    : modelStatus?.active_engine === 'opencv_random_demo'
-                      ? 'OpenCV Head Tracking Engine'
-                      : 'None (Strict YOLO Waiting for Weights)'}
+                  : modelStatus?.active_engine === 'gemini_vision'
+                    ? `Gemini Vision API (${modelStatus.gemini_model || 'gemini-3.5-flash-lite'})`
+                    : modelStatus?.active_engine === 'browser_mediapipe'
+                      ? 'MediaPipe Tracker (Uncertain until GEMINI_API_KEY set)'
+                      : modelStatus?.active_engine === 'opencv_uncertain'
+                        ? 'OpenCV Tracker (Uncertain until GEMINI_API_KEY set)'
+                        : 'None (Strict YOLO Waiting for Weights)'}
+              </span>
+            </div>
+            <div>
+              <span className="detail-k">Gemini API Key (Server)</span>
+              <span className="detail-v detail-v--mono">
+                {modelStatus?.gemini_configured
+                  ? `Configured (${modelStatus.gemini_model || 'gemini-3.5-flash-lite'})`
+                  : 'Not Configured (Set GEMINI_API_KEY in server env)'}
               </span>
             </div>
             <div>
@@ -178,7 +191,9 @@ export default function SettingsView({
             <div>
               <span className="detail-k">Detected Classes</span>
               <span className="detail-v detail-v--mono">
-                {modelStatus?.classes?.length ? modelStatus.classes.join(', ') : 'Helmet Detected / No Helmet Detected'}
+                {modelStatus?.classes?.length
+                  ? modelStatus.classes.join(', ')
+                  : 'Helmet Detected, No Helmet Detected, Uncertain'}
               </span>
             </div>
           </div>
@@ -188,10 +203,9 @@ export default function SettingsView({
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: '#7dd3fc', fontWeight: 600 }}>
                 <Cpu size={16} />
                 <span>
-                  {modelStatus?.active_engine === 'opencv_random_demo' ||
-                  modelStatus?.active_engine === 'browser_mediapipe'
-                    ? 'Active Vision Engine — Optional .pt Model Setup'
-                    : 'Setup Instructions'}
+                  {modelStatus?.active_engine === 'gemini_vision'
+                    ? 'Gemini Vision Active — Optional YOLO .pt Setup'
+                    : 'Server API Key & Model Setup'}
                 </span>
               </div>
               <p style={{ fontSize: '0.84rem', color: '#cbd5e1', marginTop: 6 }}>
@@ -287,10 +301,10 @@ export default function SettingsView({
               onChange={(e) => setForm({ ...form, detection_mode: e.target.value })}
             >
               <option value="auto">
-                Auto (Trained YOLO if connected, else Browser MediaPipe / OpenCV Vision)
+                Auto (Trained YOLO if connected, else Gemini Vision API)
               </option>
-              <option value="random_demo">
-                Browser MediaPipe / OpenCV Tracking Engine
+              <option value="gemini_vision">
+                Gemini Vision API (Multi-Person + Lighting Resilient)
               </option>
               <option value="yolo_strict">
                 Strict Trained YOLO (.pt) Only

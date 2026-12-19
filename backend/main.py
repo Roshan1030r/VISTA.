@@ -104,6 +104,11 @@ from .supabase_client import (
     storage_download_photo,
 )
 from .vision import detection_engine
+from .gemini_vision import (
+    check_rate_limit as check_gemini_rate_limit,
+    detect_helmets_with_gemini,
+    get_gemini_config,
+)
 
 
 @asynccontextmanager
@@ -398,6 +403,91 @@ def model_status(session: AuthenticatedSession = Depends(get_current_session)):
         access_token=session.access_token,
         user_id=session.user.id,
     )
+
+
+@app.get("/api/gemini-status")
+def gemini_status():
+    cfg = get_gemini_config()
+    return {
+        "configured": cfg["configured"],
+        "model": cfg["model"],
+        "provider": "gemini_vision",
+        "message": (
+            f"Gemini Vision ({cfg['model']}) is configured on the backend."
+            if cfg["configured"]
+            else "GEMINI_API_KEY is not configured in backend environment variables."
+        ),
+    }
+
+
+@app.post("/api/detect-helmets")
+def detect_helmets_endpoint(
+    payload: FrameDetectionRequest,
+    session: AuthenticatedSession = Depends(get_current_session),
+):
+    cfg = get_gemini_config()
+    if not cfg["configured"]:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                "GEMINI_API_KEY is not configured in backend environment variables. "
+                "Add GEMINI_API_KEY to .env to enable Gemini Vision helmet detection."
+            ),
+        )
+
+    allowed, retry_after = check_gemini_rate_limit(session.user.id)
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many detection requests. Please wait briefly.",
+            headers={"Retry-After": str(max(1, int(round(retry_after))))},
+        )
+
+    raw_str = payload.image_base64.strip()
+    mime_type = "image/jpeg"
+    b64_part = raw_str
+    if raw_str.startswith("data:") and ";base64," in raw_str:
+        header, b64_part = raw_str.split(";base64,", 1)
+        mime_type = header[5:].strip().lower() or "image/jpeg"
+    if mime_type not in ("image/jpeg", "image/png", "image/webp"):
+        raise HTTPException(status_code=400, detail="Unsupported image MIME type.")
+    try:
+        image_bytes = base64.b64decode(b64_part, validate=True)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid base64 image payload.") from exc
+    if len(image_bytes) < 64 or len(image_bytes) > 2_621_440:
+        raise HTTPException(status_code=400, detail="Image size must be between 64 bytes and 2.5 MB.")
+
+    t0 = time.perf_counter()
+    threshold = payload.confidence_threshold if payload.confidence_threshold is not None else 0.58
+    res = detect_helmets_with_gemini(
+        image_bytes=image_bytes,
+        mime_type=mime_type,
+        hint_count=int(payload.hint_count or 0),
+        uncertain_threshold=float(threshold),
+    )
+    if not res.get("ok"):
+        raise HTTPException(
+            status_code=int(res.get("status_code") or 502),
+            detail=str(res.get("error") or "Gemini Vision detection failed."),
+        )
+
+    detections = res["detections"]
+    helmets = sum(1 for d in detections if d["status"] == "helmet")
+    no_helmets = sum(1 for d in detections if d["status"] == "no_helmet")
+    uncertain = sum(1 for d in detections if d["status"] == "uncertain")
+    return {
+        "ready": True,
+        "configured": True,
+        "active_engine": "gemini_vision",
+        "model": res["model"],
+        "inference_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+        "persons": len(detections),
+        "helmets": helmets,
+        "no_helmets": no_helmets,
+        "uncertain": uncertain,
+        "detections": detections,
+    }
 
 
 @app.post("/api/detection/model/reload")

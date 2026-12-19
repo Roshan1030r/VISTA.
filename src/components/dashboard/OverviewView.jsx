@@ -88,15 +88,17 @@ export default function OverviewView({
   return (
     <div className="dash-section">
       {/* Model / Engine Readiness Banner */}
-      {modelStatus && !modelStatus.ready && (
+      {modelStatus && (!modelStatus.ready || modelStatus.status === 'gemini_key_missing') && (
         <div className="dash-banner dash-banner--warn">
           <div className="dash-banner__left">
             <Cpu size={20} className="dash-banner__icon" />
             <div>
               <div className="dash-banner__title">
-                {modelStatus.status === 'strict_yolo_offline'
-                  ? 'Strict YOLO (.pt) Mode Active — Switch to Auto or Connect Python AI Server'
-                  : `YOLO Helmet Model Weights Required (${modelStatus.status.toUpperCase()})`}
+                {modelStatus.status === 'gemini_key_missing'
+                  ? 'Gemini Vision API Key Needed for Green/Red Classification'
+                  : modelStatus.status === 'strict_yolo_offline'
+                    ? 'Strict YOLO (.pt) Mode Active — Switch to Auto or Connect Python AI Server'
+                    : `YOLO Helmet Model Weights Required (${modelStatus.status.toUpperCase()})`}
               </div>
               <p className="dash-banner__text">{modelStatus.error_detail}</p>
             </div>

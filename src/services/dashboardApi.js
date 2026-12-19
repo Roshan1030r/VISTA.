@@ -44,46 +44,172 @@ const _signedDownloadCache = new Map();
 const _localRecordingUrlCache = new Map();
 let _cachedSettings = { ...DEFAULT_SETTINGS };
 let _aiServerReachable = null;
+let _geminiStatusCache = { checkedAt: 0, configured: false, model: 'gemini-3.5-flash-lite', message: '' };
 
-function buildBrowserModelStatus(settings = _cachedSettings) {
+const GEMINI_API_BASE = rawApiBase
+  ? rawApiBase.endsWith('/api')
+    ? rawApiBase
+    : `${rawApiBase}/api`
+  : '/api';
+
+export async function getGeminiStatus(forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && _geminiStatusCache.checkedAt > 0 && now - _geminiStatusCache.checkedAt < 25_000) {
+    return _geminiStatusCache;
+  }
+  try {
+    const resp = await fetch(`${GEMINI_API_BASE}/gemini-status`, {
+      method: 'GET',
+      cache: 'no-store',
+    });
+    const ctype = resp.headers.get('content-type') || '';
+    if (!resp.ok || !ctype.includes('application/json')) {
+      return _geminiStatusCache;
+    }
+    const data = await resp.json();
+    _geminiStatusCache = {
+      checkedAt: now,
+      configured: Boolean(data?.configured),
+      model: String(data?.model || 'gemini-3.5-flash-lite'),
+      message: String(data?.message || ''),
+    };
+  } catch {
+    // Keep prior cache value if endpoint is momentarily unreachable
+  }
+  return _geminiStatusCache;
+}
+
+async function callGeminiDetectEndpoint(payload) {
+  const token = await getSupabaseAccessToken();
+  const headers = { 'Content-Type': 'application/json' };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
+  const resp = await fetch(`${GEMINI_API_BASE}/detect-helmets`, {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify(payload),
+  });
+
+  const ctype = resp.headers.get('content-type') || '';
+  if (!ctype.includes('application/json')) {
+    return {
+      ok: false,
+      status: resp.status || 502,
+      error: 'Gemini Vision backend endpoint is unavailable.',
+    };
+  }
+
+  const data = await resp.json().catch(() => ({}));
+  if (resp.status === 503 && data?.configured === false) {
+    _geminiStatusCache = {
+      ..._geminiStatusCache,
+      checkedAt: Date.now(),
+      configured: false,
+      message: String(data?.error || 'GEMINI_API_KEY is not configured on the server.'),
+    };
+    return {
+      ok: false,
+      configured: false,
+      status: 503,
+      error: data?.error || data?.detail || 'GEMINI_API_KEY is not configured on the server.',
+    };
+  }
+
+  if (!resp.ok) {
+    return {
+      ok: false,
+      configured: true,
+      status: resp.status,
+      retryAfter: resp.headers.get('retry-after') || undefined,
+      error: data?.error || data?.detail || `Gemini Vision request failed (HTTP ${resp.status}).`,
+    };
+  }
+
+  _geminiStatusCache = {
+    checkedAt: Date.now(),
+    configured: true,
+    model: String(data?.model || _geminiStatusCache.model),
+    message: `Gemini Vision (${data?.model || _geminiStatusCache.model}) active.`,
+  };
+
+  return {
+    ok: true,
+    configured: true,
+    model: data?.model || _geminiStatusCache.model,
+    detections: Array.isArray(data?.detections) ? data.detections : [],
+    inference_ms: Number(data?.inference_ms || 0),
+  };
+}
+
+function buildBrowserModelStatus(settings = _cachedSettings, geminiInfo = _geminiStatusCache) {
   const mode = String(settings?.detection_mode || 'auto');
   const configuredPath = String(
     settings?.model_path || DEFAULT_SETTINGS.model_path
   );
+  const geminiReady = Boolean(geminiInfo?.configured);
 
   if (mode === 'yolo_strict') {
     return {
       ready: false,
       status: 'strict_yolo_offline',
       yolo_status: 'offline',
+      gemini_configured: geminiReady,
+      gemini_model: geminiInfo?.model || 'gemini-3.5-flash-lite',
       detection_mode: mode,
       active_engine: 'none',
       configured_path: configuredPath,
       loaded_path: '',
       classes: [],
       error_detail:
-        'Strict Trained YOLO (.pt) Only mode is selected, which requires a running Python FastAPI AI backend. Switch Detection Engine Mode to Auto in Settings to use in-browser MediaPipe AI Vision.',
+        'Strict Trained YOLO (.pt) Only mode is selected, which requires a running Python FastAPI AI backend. Switch Detection Engine Mode to Auto in Settings to use Gemini Vision + MediaPipe.',
       setup_instructions: [
-        'In Settings -> Detection Engine Mode, choose Auto to activate MediaPipe Browser Vision on Vercel immediately.',
+        'In Settings -> Detection Engine Mode, choose Auto to use Gemini Vision + MediaPipe immediately.',
         'Or run the Python FastAPI backend (`npm run backend`) locally / deploy backend/ and set VITE_API_BASE_URL for custom .pt YOLO weights.',
+      ],
+    };
+  }
+
+  if (geminiReady) {
+    return {
+      ready: true,
+      status: 'ready',
+      yolo_status: 'gemini_vision',
+      gemini_configured: true,
+      gemini_model: geminiInfo?.model || 'gemini-3.5-flash-lite',
+      detection_mode: mode,
+      active_engine: 'gemini_vision',
+      configured_path: configuredPath,
+      loaded_path: `Gemini Vision (${geminiInfo?.model || 'gemini-3.5-flash-lite'}) + MediaPipe Tracker`,
+      classes: ['Helmet Detected', 'No Helmet Detected', 'Uncertain'],
+      error_detail: '',
+      setup_instructions: [
+        'Active Engine: Secure server-side Gemini Vision API paired with real-time MediaPipe multi-person tracking.',
+        'Green = Helmet Detected • Red = No Helmet Detected • Yellow = Uncertain (never logs false violations).',
+        'Upload optional trained YOLO .pt weights on a Python backend if you also want local offline inference.',
       ],
     };
   }
 
   return {
     ready: true,
-    status: 'browser_vision_active',
-    yolo_status: 'browser_mediapipe',
+    status: 'gemini_key_missing',
+    yolo_status: 'gemini_missing',
+    gemini_configured: false,
+    gemini_model: geminiInfo?.model || 'gemini-3.5-flash-lite',
     detection_mode: mode,
     active_engine: 'browser_mediapipe',
     configured_path: configuredPath,
-    loaded_path: 'MediaPipe BlazeFace + EfficientDet (In-Browser)',
-    classes: ['Helmet Detected', 'No Helmet Detected'],
-    error_detail: '',
+    loaded_path: 'MediaPipe Tracker (Set GEMINI_API_KEY in server env)',
+    classes: ['Helmet Detected', 'No Helmet Detected', 'Uncertain'],
+    error_detail:
+      'GEMINI_API_KEY is not configured in server environment variables. Detected people are tracked honestly as Uncertain (Yellow) until GEMINI_API_KEY is added to Vercel / backend .env.',
     setup_instructions: [
-      'Active Vision Engine: MediaPipe Face + Person real-time detection running directly in your browser.',
-      'Detected events, violation screenshots, and captured photos save directly to your Supabase Postgres database and vista-photos storage.',
-      'To use custom trained Ultralytics .pt YOLO weights instead, run the Python backend and set VITE_API_BASE_URL.',
+      'Add GEMINI_API_KEY in Vercel Project Settings -> Environment Variables (do NOT prefix with VITE_), then redeploy.',
+      'For local dev, add GEMINI_API_KEY=<your-key> in .env and run the FastAPI backend (`npm run backend`).',
+      'Optional: set GEMINI_MODEL=gemini-3.5-flash-lite (default) or gemini-3.8-flash on the server.',
     ],
   };
 }
@@ -399,7 +525,8 @@ export async function getModelStatus() {
     // Keep cached settings if auth isn't ready yet
   }
 
-  const statusObj = buildBrowserModelStatus(_cachedSettings);
+  const geminiInfo = await getGeminiStatus();
+  const statusObj = buildBrowserModelStatus(_cachedSettings, geminiInfo);
   if (statusObj.ready && typeof window !== 'undefined') {
     ensureBrowserVisionReady().catch(() => {});
   }
@@ -418,7 +545,8 @@ export async function reloadModel() {
     }
   }
   await ensureBrowserVisionReady();
-  return buildBrowserModelStatus(_cachedSettings);
+  const geminiInfo = await getGeminiStatus(true);
+  return buildBrowserModelStatus(_cachedSettings, geminiInfo);
 }
 
 export function uploadModelWeights(file) {
@@ -497,17 +625,21 @@ export async function detectFrame(payload) {
       persons: 0,
       helmets: 0,
       no_helmets: 0,
+      uncertain: 0,
       inference_ms: 0,
       new_violations: [],
       new_notifications: [],
     };
   }
 
-  const analysis = await runBrowserFrameAnalysis(payload, settings, userId);
+  const analysis = await runBrowserFrameAnalysis(payload, settings, userId, {
+    classifyWithGemini: callGeminiDetectEndpoint,
+    forceGemini: false,
+  });
 
   if (analysis.newEventTracks.length > 0) {
-    const evHelmets = analysis.newEventTracks.filter((d) => !d.is_violation).length;
-    const evNoHelmets = analysis.newEventTracks.filter((d) => d.is_violation).length;
+    const evHelmets = analysis.newEventTracks.filter((d) => d.status === 'helmet').length;
+    const evNoHelmets = analysis.newEventTracks.filter((d) => d.status === 'no_helmet').length;
     const avgConf =
       analysis.newEventTracks.reduce((acc, d) => acc + Number(d.confidence || 0), 0) /
       analysis.newEventTracks.length;
@@ -532,7 +664,8 @@ export async function detectFrame(payload) {
   const newNotifications = [];
 
   for (const det of analysis.detections) {
-    if (!det.is_violation || (det.consecutive_violation || 0) < confirmFrames) {
+    // Never log Uncertain (Yellow) detections as violations
+    if (det.is_uncertain || !det.is_violation || (det.consecutive_violation || 0) < confirmFrames) {
       continue;
     }
     const box = { x1: det.x1, y1: det.y1, x2: det.x2, y2: det.y2 };
@@ -610,11 +743,16 @@ export async function detectFrame(payload) {
   const hydratedViolations = await hydrateViolations(client, userId, rawViolations);
   return {
     ready: true,
-    active_engine: 'browser_mediapipe',
+    active_engine: analysis.active_engine,
+    gemini_model: analysis.gemini_model,
+    gemini_configured: analysis.gemini_configured,
+    gemini_latency_ms: analysis.gemini_latency_ms,
+    gemini_error: analysis.gemini_error,
     detections: analysis.detections,
     persons: analysis.persons,
     helmets: analysis.helmets,
     no_helmets: analysis.no_helmets,
+    uncertain: analysis.uncertain,
     inference_ms: analysis.inference_ms,
     new_violations: hydratedViolations,
     new_notifications: newNotifications,
@@ -1420,17 +1558,22 @@ export async function capturePhoto(payload) {
   let personsDetected = 0;
   let helmetsDetected = 0;
   let noHelmetsDetected = 0;
+  let uncertainDetected = 0;
   let inferenceMs = 0;
   let detections = [];
   let blob = null;
 
   try {
     if (settings.detection_mode !== 'yolo_strict') {
-      const analysis = await runBrowserFrameAnalysis(payload, settings, userId);
+      const analysis = await runBrowserFrameAnalysis(payload, settings, userId, {
+        classifyWithGemini: callGeminiDetectEndpoint,
+        forceGemini: true,
+      });
       detections = analysis.detections;
       personsDetected = analysis.persons;
       helmetsDetected = analysis.helmets;
       noHelmetsDetected = analysis.no_helmets;
+      uncertainDetected = analysis.uncertain;
       inferenceMs = analysis.inference_ms;
 
       const stamp = new Date().toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
@@ -1494,6 +1637,7 @@ export async function capturePhoto(payload) {
       persons: personsDetected,
       helmets: helmetsDetected,
       no_helmets: noHelmetsDetected,
+      uncertain: uncertainDetected,
       inference_ms: inferenceMs,
       detections,
     },

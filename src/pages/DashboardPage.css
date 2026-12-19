@@ -1066,6 +1066,10 @@
   color: #f87171;
 }
 
+.telemetry-stat--yellow .telemetry-stat__val {
+  color: #fbbf24;
+}
+
 .live-box-list,
 .session-vio-list {
   margin-top: 14px;
@@ -1093,6 +1097,11 @@
 .live-box-item.is-alert {
   border-color: rgba(239, 68, 68, 0.45);
   color: #fecaca;
+}
+
+.live-box-item.is-uncertain {
+  border-color: rgba(245, 158, 11, 0.48);
+  color: #fde68a;
 }
 
 .session-vio-item {

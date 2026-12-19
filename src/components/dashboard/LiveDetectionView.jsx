@@ -11,6 +11,7 @@ import {
   Cpu,
   ShieldCheck,
   ShieldAlert,
+  HelpCircle,
   Upload,
   Eye,
   Circle,
@@ -93,7 +94,11 @@ export default function LiveDetectionView({
     persons: 0,
     helmets: 0,
     no_helmets: 0,
+    uncertain: 0,
     inference_ms: 0,
+    gemini_latency_ms: 0,
+    gemini_model: '',
+    gemini_error: '',
     detections: [],
   });
   const [sessionViolations, setSessionViolations] = useState([]);
@@ -181,10 +186,20 @@ export default function LiveDetectionView({
       const boxW = Math.max(8, (det.x2 - det.x1) * vw);
       const boxH = Math.max(8, (det.y2 - det.y1) * vh);
 
-      const isVio = Boolean(det.is_violation);
-      const borderColor = isVio ? '#EF4444' : '#10B981';
-      const fillTint = isVio ? 'rgba(239, 68, 68, 0.12)' : 'rgba(16, 185, 129, 0.10)';
-      const pillBg = isVio ? 'rgba(220, 38, 38, 0.94)' : 'rgba(5, 150, 105, 0.94)';
+      const isUncertain = Boolean(det.is_uncertain) || det.status === 'uncertain';
+      const isVio = !isUncertain && Boolean(det.is_violation);
+      const borderColor = isUncertain ? '#F59E0B' : isVio ? '#EF4444' : '#10B981';
+      const fillTint = isUncertain
+        ? 'rgba(245, 158, 11, 0.14)'
+        : isVio
+          ? 'rgba(239, 68, 68, 0.12)'
+          : 'rgba(16, 185, 129, 0.10)';
+      const pillBg = isUncertain
+        ? 'rgba(245, 158, 11, 0.96)'
+        : isVio
+          ? 'rgba(220, 38, 38, 0.94)'
+          : 'rgba(5, 150, 105, 0.94)';
+      const pillText = isUncertain ? '#111827' : '#FFFFFF';
 
       // Subtle fill inside bounding box
       ctx.fillStyle = fillTint;
@@ -215,7 +230,8 @@ export default function LiveDetectionView({
       ctx.stroke();
 
       // Label above box
-      const labelText = `${det.label} • ${det.confidence_pct.toFixed(1)}%`;
+      const confPct = Number(det.confidence_pct || 0);
+      const labelText = confPct > 0 ? `${det.label} • ${confPct.toFixed(1)}%` : det.label;
       const fontSize = Math.max(14, Math.round(vw / 42));
       ctx.font = `700 ${fontSize}px Inter, system-ui, sans-serif`;
       const textWidth = ctx.measureText(labelText).width;
@@ -225,7 +241,7 @@ export default function LiveDetectionView({
       ctx.fillStyle = pillBg;
       ctx.fillRect(x1, labelY, textWidth + 16, pillH);
 
-      ctx.fillStyle = '#FFFFFF';
+      ctx.fillStyle = pillText;
       ctx.textBaseline = 'middle';
       ctx.fillText(labelText, x1 + 8, labelY + pillH / 2);
     });
@@ -473,6 +489,7 @@ export default function LiveDetectionView({
       const persons = res.persons || 0;
       const helmets = res.helmets || 0;
       const noHelmets = res.no_helmets || 0;
+      const uncertain = res.uncertain || 0;
 
       if (recordingRef.current) {
         recordStatsRef.current.maxPersons = Math.max(recordStatsRef.current.maxPersons, persons);
@@ -486,7 +503,11 @@ export default function LiveDetectionView({
         persons,
         helmets,
         no_helmets: noHelmets,
+        uncertain,
         inference_ms: res.inference_ms || 0,
+        gemini_latency_ms: res.gemini_latency_ms || 0,
+        gemini_model: res.gemini_model || '',
+        gemini_error: res.gemini_error || '',
         detections: dets,
       });
 
@@ -894,12 +915,20 @@ export default function LiveDetectionView({
           persons: res.detection.persons || 0,
           helmets: res.detection.helmets || 0,
           no_helmets: res.detection.no_helmets || 0,
+          uncertain: res.detection.uncertain || 0,
           inference_ms: res.detection.inference_ms || 0,
+          gemini_latency_ms: 0,
+          gemini_model: '',
+          gemini_error: '',
           detections: res.detection.detections || [],
         });
       }
       setPhotoMsg(
-        `Photo saved to Supabase Storage (${res?.detection?.persons ?? 0} person(s) detected).`
+        `Photo saved to Supabase Storage (${res?.detection?.persons ?? 0} person(s): ${
+          res?.detection?.helmets ?? 0
+        } Helmet, ${res?.detection?.no_helmets ?? 0} No Helmet, ${
+          res?.detection?.uncertain ?? 0
+        } Uncertain).`
       );
     } catch (err) {
       setCamError(err.message || 'Failed to capture and upload photo to Supabase Storage.');
@@ -1128,6 +1157,36 @@ export default function LiveDetectionView({
         </div>
       )}
 
+      {modelStatus && modelStatus.ready && modelStatus.status === 'gemini_key_missing' && (
+        <div className="dash-banner dash-banner--warn">
+          <div className="dash-banner__left">
+            <Cpu size={20} className="dash-banner__icon" />
+            <div>
+              <div className="dash-banner__title">
+                Gemini Vision API Key Required (Showing Uncertain / Yellow Tracking Boxes)
+              </div>
+              <p className="dash-banner__text">{modelStatus.error_detail}</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            className="btn btn-glass dash-btn-sm"
+            onClick={onNavigateSettings}
+          >
+            View Setup Guide
+          </button>
+        </div>
+      )}
+
+      {telemetry.gemini_error && detecting && modelStatus?.gemini_configured && (
+        <div className="dash-banner dash-banner--warn" role="status">
+          <div className="dash-banner__left">
+            <AlertCircle size={18} />
+            <span>{telemetry.gemini_error}</span>
+          </div>
+        </div>
+      )}
+
       {recordingMsg && (
         <div className="dash-banner dash-banner--ok">
           <div className="dash-banner__left">
@@ -1179,11 +1238,13 @@ export default function LiveDetectionView({
                 Engine:{' '}
                 {modelStatus?.active_engine === 'yolo'
                   ? 'YOLO Ready'
-                  : modelStatus?.active_engine === 'browser_mediapipe'
-                    ? 'MediaPipe Vision'
-                    : modelStatus?.active_engine === 'opencv_random_demo'
-                      ? 'OpenCV Vision'
-                      : 'Not Loaded'}
+                  : modelStatus?.active_engine === 'gemini_vision'
+                    ? `Gemini Vision (${modelStatus.gemini_model || 'flash'})`
+                    : modelStatus?.active_engine === 'browser_mediapipe'
+                      ? 'MediaPipe (Uncertain)'
+                      : modelStatus?.active_engine === 'opencv_uncertain'
+                        ? 'OpenCV (Uncertain)'
+                        : 'Not Loaded'}
               </span>
             </div>
           </div>
@@ -1247,26 +1308,55 @@ export default function LiveDetectionView({
                 <span className="telemetry-stat__label">No Helmet</span>
                 <span className="telemetry-stat__val">{telemetry.no_helmets}</span>
               </div>
-              <div className="telemetry-stat">
-                <span className="telemetry-stat__label">Latency</span>
-                <span className="telemetry-stat__val">{telemetry.inference_ms}ms</span>
+              <div className="telemetry-stat telemetry-stat--yellow">
+                <span className="telemetry-stat__label">Uncertain</span>
+                <span className="telemetry-stat__val">{telemetry.uncertain || 0}</span>
+              </div>
+              <div className="telemetry-stat" style={{ gridColumn: '1 / -1', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <span className="telemetry-stat__label">
+                  Track Latency {telemetry.gemini_latency_ms > 0 ? `• Gemini API: ${telemetry.gemini_latency_ms}ms` : ''}
+                </span>
+                <span className="telemetry-stat__val" style={{ fontSize: '1.05rem' }}>
+                  {telemetry.inference_ms}ms
+                </span>
               </div>
             </div>
 
             {telemetry.detections.length > 0 && (
               <div className="live-box-list">
-                {telemetry.detections.map((d, idx) => (
-                  <div
-                    key={`${d.track_id}-${idx}`}
-                    className={`live-box-item ${d.is_violation ? 'is-alert' : 'is-safe'}`}
-                  >
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                      {d.is_violation ? <ShieldAlert size={14} /> : <ShieldCheck size={14} />}
-                      {d.label} ({d.track_id})
-                    </span>
-                    <strong>{d.confidence_pct.toFixed(1)}%</strong>
-                  </div>
-                ))}
+                {telemetry.detections.map((d, idx) => {
+                  const isUncertain = Boolean(d.is_uncertain) || d.status === 'uncertain';
+                  const isVio = !isUncertain && Boolean(d.is_violation);
+                  const clsName = isUncertain ? 'is-uncertain' : isVio ? 'is-alert' : 'is-safe';
+                  return (
+                    <div
+                      key={`${d.track_id}-${idx}`}
+                      className={`live-box-item ${clsName}`}
+                      title={d.reason || ''}
+                    >
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                        {isUncertain ? (
+                          <HelpCircle size={14} />
+                        ) : isVio ? (
+                          <ShieldAlert size={14} />
+                        ) : (
+                          <ShieldCheck size={14} />
+                        )}
+                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {d.label} ({d.track_id})
+                          {d.helmet_color && d.helmet_color !== 'none' && d.helmet_color !== 'unknown'
+                            ? ` • ${d.helmet_color}`
+                            : ''}
+                        </span>
+                      </span>
+                      <strong>
+                        {Number(d.confidence_pct || 0) > 0
+                          ? `${Number(d.confidence_pct).toFixed(1)}%`
+                          : '—'}
+                      </strong>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -1428,6 +1518,19 @@ export default function LiveDetectionView({
                     <span>{formatDateTime(photo.captured_at)}</span>
                     <span>
                       Helmets: {photo.helmets_detected} • No Helmet: {photo.no_helmets_detected}
+                      {Math.max(
+                        0,
+                        (photo.persons_detected || 0) -
+                          (photo.helmets_detected || 0) -
+                          (photo.no_helmets_detected || 0)
+                      ) > 0
+                        ? ` • Uncertain: ${Math.max(
+                            0,
+                            (photo.persons_detected || 0) -
+                              (photo.helmets_detected || 0) -
+                              (photo.no_helmets_detected || 0)
+                          )}`
+                        : ''}
                     </span>
                   </div>
                   <div className="photo-card__actions">

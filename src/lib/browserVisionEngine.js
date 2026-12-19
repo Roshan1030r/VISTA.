@@ -1,19 +1,36 @@
 /**
- * Client-side MediaPipe Face & Person detection + IoU/centroid object tracker.
- * Enables live webcam helmet compliance detection, annotated photo capture,
- * and confirmed violation evidence generation directly in the browser without
- * requiring an external Python inference server.
+ * Hybrid Browser AI Vision Engine:
+ * 1. MediaPipe FaceDetector + EfficientDet ObjectDetector (person) for smooth,
+ *    zero-flicker real-time multi-person localization & tracking in the browser.
+ * 2. Low-light luminance enhancement for dark, backlit, or uneven lighting scenes.
+ * 3. Visual-change-gated Gemini Vision API classification (called strictly via
+ *    authenticated server endpoints — ZERO API keys in frontend code).
+ * 4. Three honest classifications:
+ *    - Helmet Detected (Green #10B981)
+ *    - No Helmet Detected (Red #EF4444)
+ *    - Uncertain (Yellow #F59E0B) — shown while verifying or if unclear / API unavailable.
+ *
+ * ZERO hardcoded, random, or simulated detection results.
  */
 
 const WASM_BASE_PATH = '/mediapipe/wasm';
 const FACE_MODEL_PATH = '/mediapipe/models/blaze_face_short_range.tflite';
 const OBJECT_MODEL_PATH = '/mediapipe/models/efficientdet_lite0.tflite';
 
+const SIG_W = 16;
+const SIG_H = 12;
+const GEMINI_MIN_CHANGE_INTERVAL_MS = 1100;
+const GEMINI_UNCERTAIN_RETRY_MS = 2800;
+const GEMINI_STATIC_RECHECK_MS = 4500;
+const GEMINI_EMPTY_RECHECK_MS = 6500;
+const GEMINI_FRAME_DIFF_THRESHOLD = 11.0;
+
 let _visionInitPromise = null;
 let _faceDetector = null;
 let _objectDetector = null;
 let _visionInitError = '';
-let _lastDetectTimestampMs = 0;
+let _sigCanvas = null;
+let _workCanvas = null;
 
 function clamp01(v) {
   return Math.max(0, Math.min(1, v));
@@ -53,7 +70,7 @@ export async function ensureBrowserVisionReady() {
           delegate: 'CPU',
         },
         runningMode: 'IMAGE',
-        minDetectionConfidence: 0.36,
+        minDetectionConfidence: 0.34,
         minSuppressionThreshold: 0.3,
       });
 
@@ -64,12 +81,11 @@ export async function ensureBrowserVisionReady() {
             delegate: 'CPU',
           },
           runningMode: 'IMAGE',
-          scoreThreshold: 0.36,
+          scoreThreshold: 0.34,
           categoryAllowlist: ['person'],
-          maxResults: 8,
+          maxResults: 12,
         });
       } catch {
-        // ObjectDetector is optional fallback for distant/full-helmet persons
         _objectDetector = null;
       }
 
@@ -96,6 +112,79 @@ export function getBrowserVisionInfo() {
   };
 }
 
+/**
+ * Computes a tiny 16x12 grayscale signature and mean luminance of the frame.
+ */
+function computeFrameSignature(canvas) {
+  if (!_sigCanvas) {
+    _sigCanvas = document.createElement('canvas');
+    _sigCanvas.width = SIG_W;
+    _sigCanvas.height = SIG_H;
+  }
+  const ctx = _sigCanvas.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(canvas, 0, 0, SIG_W, SIG_H);
+  const data = ctx.getImageData(0, 0, SIG_W, SIG_H).data;
+  const lumas = new Float32Array(SIG_W * SIG_H);
+  let sum = 0;
+  for (let i = 0, p = 0; i < data.length; i += 4, p += 1) {
+    const y = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+    lumas[p] = y;
+    sum += y;
+  }
+  return {
+    sig: lumas,
+    meanLuma: sum / lumas.length,
+  };
+}
+
+function signatureDiff(a, b) {
+  if (!a || !b || a.length !== b.length) return 999;
+  let total = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    total += Math.abs(a[i] - b[i]);
+  }
+  return total / a.length;
+}
+
+/**
+ * Returns a brightness/contrast-normalized working canvas for low-light frames
+ * so MediaPipe & Gemini detect helmets accurately even in dim or backlit environments.
+ */
+function prepareEnhancedCanvas(sourceCanvas, meanLuma) {
+  if (meanLuma >= 78) {
+    return sourceCanvas;
+  }
+  if (!_workCanvas) {
+    _workCanvas = document.createElement('canvas');
+  }
+  const w = Math.max(1, sourceCanvas.width);
+  const h = Math.max(1, sourceCanvas.height);
+  _workCanvas.width = w;
+  _workCanvas.height = h;
+  const ctx = _workCanvas.getContext('2d');
+  const gain = meanLuma < 45 ? 1.55 : 1.28;
+  ctx.filter = `brightness(${gain.toFixed(2)}) contrast(1.18)`;
+  ctx.drawImage(sourceCanvas, 0, 0, w, h);
+  ctx.filter = 'none';
+  return _workCanvas;
+}
+
+/**
+ * Encodes a downscaled JPEG (max 768px width) to minimize API payload size & latency
+ * while preserving crisp helmet details across multiple workers and distances.
+ */
+export function encodeCanvasForGemini(sourceCanvas, maxWidth = 768, quality = 0.82) {
+  const nw = Math.max(1, sourceCanvas.width);
+  const nh = Math.max(1, sourceCanvas.height);
+  const scale = Math.min(1, maxWidth / nw);
+  const out = document.createElement('canvas');
+  out.width = Math.round(nw * scale);
+  out.height = Math.round(nh * scale);
+  const ctx = out.getContext('2d');
+  ctx.drawImage(sourceCanvas, 0, 0, out.width, out.height);
+  return out.toDataURL('image/jpeg', quality);
+}
+
 class BrowserCameraTracker {
   constructor(iouThreshold = 0.28, maxMissedSeconds = 2.5) {
     this.iouThreshold = iouThreshold;
@@ -103,6 +192,19 @@ class BrowserCameraTracker {
     this.nextId = 1;
     this.tracks = new Map();
     this.recentViolationZones = [];
+
+    // Gemini scheduling & caching state
+    this.lastGeminiTsMs = 0;
+    this.lastFrameSig = null;
+    this.lastMediaPipeCount = -1;
+    this.lastGeminiDets = [];
+    this.lastGeminiDetsTsMs = 0;
+    this.geminiInFlight = false;
+    this.geminiBackoffUntilMs = 0;
+    this.geminiLastError = '';
+    this.geminiConfigured = null;
+    this.lastGeminiModel = '';
+    this.lastGeminiLatencyMs = 0;
   }
 
   _pruneStale(nowSec) {
@@ -145,18 +247,65 @@ class BrowserCameraTracker {
     return bestTid;
   }
 
-  assignTrackStates(headBoxes, nowSec) {
-    this._pruneStale(nowSec);
-    const used = new Set();
-    const detections = [];
+  applyGeminiResults(geminiDets, nowMs) {
+    this.lastGeminiDets = Array.isArray(geminiDets) ? geminiDets : [];
+    this.lastGeminiDetsTsMs = nowMs;
+    this.geminiLastError = '';
+    this.geminiConfigured = true;
 
+    const usedGemini = new Set();
+    for (const track of this.tracks.values()) {
+      let bestIdx = -1;
+      let bestScore = 0;
+      for (let i = 0; i < this.lastGeminiDets.length; i += 1) {
+        if (usedGemini.has(i)) continue;
+        const gd = this.lastGeminiDets[i];
+        const iou = boxIou(track.box, gd);
+        const cx = (track.box.x1 + track.box.x2) / 2;
+        const cy = (track.box.y1 + track.box.y2) / 2;
+        const gcx = (gd.x1 + gd.x2) / 2;
+        const gcy = (gd.y1 + gd.y2) / 2;
+        const dist = Math.hypot(cx - gcx, cy - gcy);
+        const score = iou >= 0.15 ? iou + 0.5 : dist < 0.18 ? 0.45 - dist : 0;
+        if (score > bestScore) {
+          bestScore = score;
+          bestIdx = i;
+        }
+      }
+
+      if (bestIdx >= 0) {
+        usedGemini.add(bestIdx);
+        const matched = this.lastGeminiDets[bestIdx];
+        track.verifiedStatus = matched.status;
+        track.verifiedLabel = matched.label;
+        track.verifiedConfidence = matched.confidence;
+        track.verifiedConfidencePct = matched.confidence_pct;
+        track.verifiedHelmetColor = matched.helmet_color || 'unknown';
+        track.verifiedReason = matched.reason || '';
+        track.verifiedAtMs = nowMs;
+      }
+    }
+  }
+
+  buildTrackedDetections(headBoxes, nowSec, nowMs, cooldownSeconds) {
+    this._pruneStale(nowSec);
+    this.recentViolationZones = this.recentViolationZones.filter(
+      (z) => nowSec - z.ts < cooldownSeconds
+    );
+
+    const matchedTracks = new Set();
+    const matchedGeminiIdx = new Set();
+    const trackedDetections = [];
+    const newEventTracks = [];
+
+    const geminiFresh = nowMs - this.lastGeminiDetsTsMs < 9000;
+
+    // 1. Match each MediaPipe head box onto a smooth persistent track
     for (const box of headBoxes) {
-      let tid = this._matchTrack(box, used);
+      let tid = this._matchTrack(box, matchedTracks);
       if (!tid) {
         tid = `TRK-${this.nextId}`;
         this.nextId += 1;
-        const isVio = Math.random() < 0.45;
-        const conf = Math.round((0.84 + Math.random() * 0.13) * 10000) / 10000;
         this.tracks.set(tid, {
           box,
           lastSeen: nowSec,
@@ -164,103 +313,198 @@ class BrowserCameraTracker {
           lastViolationLogged: 0,
           countedAsPerson: false,
           countedState: null,
-          isViolationState: isVio,
-          confidenceState: conf,
-          expiresAt: nowSec + (7 + Math.random() * 4.5),
+          verifiedStatus: 'uncertain',
+          verifiedLabel: 'Uncertain',
+          verifiedConfidence: 0,
+          verifiedConfidencePct: 0,
+          verifiedHelmetColor: 'unknown',
+          verifiedReason: '',
+          verifiedAtMs: 0,
         });
-      } else {
-        const track = this.tracks.get(tid);
-        if (!track.expiresAt || nowSec >= track.expiresAt) {
-          track.isViolationState = Math.random() < 0.45;
-          track.confidenceState =
-            Math.round((0.84 + Math.random() * 0.13) * 10000) / 10000;
-          track.expiresAt = nowSec + (7 + Math.random() * 4.5);
+      }
+
+      const track = this.tracks.get(tid);
+      // Smooth box jitter slightly when moving slowly
+      track.box = {
+        x1: box.x1 * 0.72 + track.box.x1 * 0.28,
+        y1: box.y1 * 0.72 + track.box.y1 * 0.28,
+        x2: box.x2 * 0.72 + track.box.x2 * 0.28,
+        y2: box.y2 * 0.72 + track.box.y2 * 0.28,
+      };
+      track.lastSeen = nowSec;
+      matchedTracks.add(tid);
+
+      // Pair with fresh Gemini classification if available
+      if (geminiFresh && this.lastGeminiDets.length > 0) {
+        let bestIdx = -1;
+        let bestScore = 0;
+        for (let i = 0; i < this.lastGeminiDets.length; i += 1) {
+          if (matchedGeminiIdx.has(i)) continue;
+          const gd = this.lastGeminiDets[i];
+          const iou = boxIou(track.box, gd);
+          const dist = Math.hypot(
+            (track.box.x1 + track.box.x2) / 2 - (gd.x1 + gd.x2) / 2,
+            (track.box.y1 + track.box.y2) / 2 - (gd.y1 + gd.y2) / 2
+          );
+          const score = iou >= 0.15 ? iou + 0.5 : dist < 0.18 ? 0.45 - dist : 0;
+          if (score > bestScore) {
+            bestScore = score;
+            bestIdx = i;
+          }
+        }
+        if (bestIdx >= 0) {
+          matchedGeminiIdx.add(bestIdx);
+          const gd = this.lastGeminiDets[bestIdx];
+          track.verifiedStatus = gd.status;
+          track.verifiedLabel = gd.label;
+          track.verifiedConfidence = gd.confidence;
+          track.verifiedConfidencePct = gd.confidence_pct;
+          track.verifiedHelmetColor = gd.helmet_color || 'unknown';
+          track.verifiedReason = gd.reason || '';
+          track.verifiedAtMs = this.lastGeminiDetsTsMs;
         }
       }
 
-      used.add(tid);
-      const track = this.tracks.get(tid);
-      const isVio = Boolean(track.isViolationState);
-      const conf = Number(track.confidenceState);
+      const verifiedFresh =
+        track.verifiedAtMs > 0 && nowMs - track.verifiedAtMs < 9500;
+      const status = verifiedFresh ? track.verifiedStatus : 'uncertain';
+      const isVio = status === 'no_helmet';
+      const isUncertain = status !== 'helmet' && status !== 'no_helmet';
+      const label =
+        status === 'helmet'
+          ? 'Helmet Detected'
+          : status === 'no_helmet'
+            ? 'No Helmet Detected'
+            : 'Uncertain';
+      const conf = verifiedFresh ? Number(track.verifiedConfidence || 0) : 0;
+      const confPct = verifiedFresh ? Number(track.verifiedConfidencePct || 0) : 0;
 
-      detections.push({
-        x1: box.x1,
-        y1: box.y1,
-        x2: box.x2,
-        y2: box.y2,
-        label: isVio ? 'No Helmet Detected' : 'Helmet Detected',
-        raw_class: isVio ? 'no_helmet' : 'helmet',
-        is_violation: isVio,
-        confidence: conf,
-        confidence_pct: Math.round(conf * 1000) / 10,
-        _prematchedTid: tid,
-      });
-    }
+      track.consecutiveViolation = isVio ? (track.consecutiveViolation || 0) + 1 : 0;
 
-    return detections;
-  }
-
-  update(rawDetections, nowSec, cooldownSeconds) {
-    this._pruneStale(nowSec);
-    this.recentViolationZones = this.recentViolationZones.filter(
-      (z) => nowSec - z.ts < cooldownSeconds
-    );
-
-    const matched = new Set();
-    const newEventTracks = [];
-
-    const tracked = rawDetections.map((det) => {
-      const box = { x1: det.x1, y1: det.y1, x2: det.x2, y2: det.y2 };
-      const pre = det._prematchedTid;
-      delete det._prematchedTid;
-
-      let tid =
-        pre && this.tracks.has(pre) && !matched.has(pre)
-          ? pre
-          : this._matchTrack(box, matched);
-
-      if (!tid) {
-        tid = `TRK-${this.nextId}`;
-        this.nextId += 1;
-        this.tracks.set(tid, {
-          box,
-          lastSeen: nowSec,
-          consecutiveViolation: det.is_violation ? 1 : 0,
-          lastViolationLogged: 0,
-          countedAsPerson: false,
-          countedState: null,
-        });
-      } else {
-        const track = this.tracks.get(tid);
-        track.box = box;
-        track.lastSeen = nowSec;
-        track.consecutiveViolation = det.is_violation
-          ? (track.consecutiveViolation || 0) + 1
-          : 0;
-      }
-
-      matched.add(tid);
-      const track = this.tracks.get(tid);
       const out = {
-        ...det,
+        x1: track.box.x1,
+        y1: track.box.y1,
+        x2: track.box.x2,
+        y2: track.box.y2,
+        status,
+        label,
+        raw_class: status,
+        is_violation: isVio,
+        is_uncertain: isUncertain,
+        confidence: conf,
+        confidence_pct: confPct,
+        helmet_color: verifiedFresh ? track.verifiedHelmetColor : 'unknown',
+        reason:
+          verifiedFresh && track.verifiedReason
+            ? track.verifiedReason
+            : this.geminiLastError || 'Verifying with Gemini Vision',
         track_id: tid,
         consecutive_violation: track.consecutiveViolation,
       };
+      trackedDetections.push(out);
 
-      const stateLabel = out.is_violation ? 'no_helmet' : 'helmet';
-      if (
-        !track.countedAsPerson ||
-        (track.countedState !== stateLabel && stateLabel === 'no_helmet')
-      ) {
-        track.countedAsPerson = true;
-        track.countedState = stateLabel;
-        newEventTracks.push(out);
+      if (!isUncertain) {
+        const stateLabel = isVio ? 'no_helmet' : 'helmet';
+        if (
+          !track.countedAsPerson ||
+          (track.countedState !== stateLabel && stateLabel === 'no_helmet')
+        ) {
+          track.countedAsPerson = true;
+          track.countedState = stateLabel;
+          newEventTracks.push(out);
+        }
       }
+    }
 
-      return out;
-    });
+    // 2. Include any people found directly by Gemini Vision that MediaPipe missed
+    //    (e.g., far-away workers, back-turned angles, full-face helmets covering faces)
+    if (geminiFresh) {
+      for (let i = 0; i < this.lastGeminiDets.length; i += 1) {
+        if (matchedGeminiIdx.has(i)) continue;
+        const gd = this.lastGeminiDets[i];
+        let tid = this._matchTrack(gd, matchedTracks);
+        if (!tid) {
+          tid = `TRK-${this.nextId}`;
+          this.nextId += 1;
+          this.tracks.set(tid, {
+            box: { x1: gd.x1, y1: gd.y1, x2: gd.x2, y2: gd.y2 },
+            lastSeen: nowSec,
+            consecutiveViolation: gd.status === 'no_helmet' ? 1 : 0,
+            lastViolationLogged: 0,
+            countedAsPerson: false,
+            countedState: null,
+            verifiedStatus: gd.status,
+            verifiedLabel: gd.label,
+            verifiedConfidence: gd.confidence,
+            verifiedConfidencePct: gd.confidence_pct,
+            verifiedHelmetColor: gd.helmet_color || 'unknown',
+            verifiedReason: gd.reason || '',
+            verifiedAtMs: this.lastGeminiDetsTsMs,
+          });
+        } else {
+          const track = this.tracks.get(tid);
+          track.box = { x1: gd.x1, y1: gd.y1, x2: gd.x2, y2: gd.y2 };
+          track.lastSeen = nowSec;
+          track.consecutiveViolation =
+            gd.status === 'no_helmet' ? (track.consecutiveViolation || 0) + 1 : 0;
+        }
+        matchedTracks.add(tid);
+        const track = this.tracks.get(tid);
+        const isVio = gd.status === 'no_helmet';
+        const isUncertain = gd.status !== 'helmet' && gd.status !== 'no_helmet';
 
-    return { trackedDetections: tracked, newEventTracks };
+        const out = {
+          ...gd,
+          track_id: tid,
+          consecutive_violation: track.consecutiveViolation,
+        };
+        trackedDetections.push(out);
+
+        if (!isUncertain) {
+          const stateLabel = isVio ? 'no_helmet' : 'helmet';
+          if (
+            !track.countedAsPerson ||
+            (track.countedState !== stateLabel && stateLabel === 'no_helmet')
+          ) {
+            track.countedAsPerson = true;
+            track.countedState = stateLabel;
+            newEventTracks.push(out);
+          }
+        }
+      }
+    }
+
+    return { trackedDetections, newEventTracks };
+  }
+
+  shouldQueryGemini(sig, mediaPipeCount, currentDetections, nowMs) {
+    if (this.geminiInFlight) return false;
+    if (nowMs < this.geminiBackoffUntilMs) return false;
+    if (this.geminiConfigured === false && nowMs - this.lastGeminiTsMs < 30_000) {
+      return false;
+    }
+
+    const elapsed = nowMs - this.lastGeminiTsMs;
+    if (this.lastGeminiTsMs === 0) return true;
+
+    const countChanged = mediaPipeCount !== this.lastMediaPipeCount;
+    if (countChanged && elapsed >= 650) return true;
+
+    const diff = signatureDiff(sig, this.lastFrameSig);
+    if (diff >= GEMINI_FRAME_DIFF_THRESHOLD && elapsed >= GEMINI_MIN_CHANGE_INTERVAL_MS) {
+      return true;
+    }
+
+    const hasUncertain = currentDetections.some((d) => d.is_uncertain);
+    if (hasUncertain && elapsed >= GEMINI_UNCERTAIN_RETRY_MS) {
+      return true;
+    }
+
+    if (mediaPipeCount === 0 && currentDetections.length === 0) {
+      return elapsed >= GEMINI_EMPTY_RECHECK_MS;
+    }
+
+    return elapsed >= GEMINI_STATIC_RECHECK_MS;
   }
 
   canTriggerViolation(tid, box, nowSec, cooldownSeconds) {
@@ -351,7 +595,7 @@ function detectHeadBoxesOnCanvas(canvas) {
     }
   }
 
-  // Fallback / long-range support: catch persons whose faces are small, angled, or helmet-covered
+  // Catch persons whose faces are small, far away, side-profile, or obscured by helmets
   if (_objectDetector) {
     const objResult = _objectDetector.detect(canvas);
     const objects = objResult?.detections || [];
@@ -410,10 +654,17 @@ export async function renderAnnotatedJpegBlob(sourceCanvas, detections, bannerTe
     const y1 = det.y1 * h;
     const bw = Math.max(8, (det.x2 - det.x1) * w);
     const bh = Math.max(8, (det.y2 - det.y1) * h);
-    const isVio = Boolean(det.is_violation);
-    const color = isVio ? '#EF4444' : '#10B981';
+    const isUncertain = Boolean(det.is_uncertain) || det.status === 'uncertain';
+    const isVio = !isUncertain && Boolean(det.is_violation);
 
-    ctx.fillStyle = isVio ? 'rgba(239, 68, 68, 0.12)' : 'rgba(16, 185, 129, 0.10)';
+    const color = isUncertain ? '#F59E0B' : isVio ? '#EF4444' : '#10B981';
+    const tint = isUncertain
+      ? 'rgba(245, 158, 11, 0.14)'
+      : isVio
+        ? 'rgba(239, 68, 68, 0.12)'
+        : 'rgba(16, 185, 129, 0.10)';
+
+    ctx.fillStyle = tint;
     ctx.fillRect(x1, y1, bw, bh);
 
     ctx.strokeStyle = color;
@@ -422,7 +673,8 @@ export async function renderAnnotatedJpegBlob(sourceCanvas, detections, bannerTe
 
     const fontPx = Math.max(12, Math.round(w / 46));
     ctx.font = `700 ${fontPx}px Inter, system-ui, sans-serif`;
-    const labelTxt = `${det.label} ${Number(det.confidence_pct || 0).toFixed(1)}%`;
+    const pct = Number(det.confidence_pct || 0);
+    const labelTxt = pct > 0 ? `${det.label} ${pct.toFixed(1)}%` : det.label;
     const metrics = ctx.measureText(labelTxt);
     const padX = 7;
     const pillH = fontPx + 10;
@@ -431,7 +683,7 @@ export async function renderAnnotatedJpegBlob(sourceCanvas, detections, bannerTe
 
     ctx.fillStyle = color;
     ctx.fillRect(x1, ty, pillW, pillH);
-    ctx.fillStyle = '#FFFFFF';
+    ctx.fillStyle = isUncertain ? '#111827' : '#FFFFFF';
     ctx.textBaseline = 'middle';
     ctx.fillText(labelTxt, x1 + padX, ty + pillH / 2);
   });
@@ -460,40 +712,130 @@ export async function renderAnnotatedJpegBlob(sourceCanvas, detections, bannerTe
   });
 }
 
-export async function runBrowserFrameAnalysis(payload, settings, userId = 'anon') {
+/**
+ * Runs real-time MediaPipe tracking and schedules non-blocking Gemini Vision API
+ * classification via the supplied `classifyWithGemini` server callback.
+ */
+export async function runBrowserFrameAnalysis(
+  payload,
+  settings,
+  userId = 'anon',
+  options = {}
+) {
+  const { classifyWithGemini = null, forceGemini = false } = options;
+
   const readyState = await ensureBrowserVisionReady();
   if (!readyState.ready) {
     throw new Error(readyState.error || 'Browser vision runtime failed to initialize.');
   }
 
-  const canvas = await resolveCanvasFromPayload(payload);
+  const rawCanvas = await resolveCanvasFromPayload(payload);
   const t0 = performance.now();
+  const { sig, meanLuma } = computeFrameSignature(rawCanvas);
+  const enhancedCanvas = prepareEnhancedCanvas(rawCanvas, meanLuma);
 
-  // Throttle slightly if called faster than ~16ms
-  const nowPerf = performance.now();
-  if (nowPerf - _lastDetectTimestampMs < 5) {
-    await new Promise((r) => setTimeout(r, 5));
-  }
-  _lastDetectTimestampMs = performance.now();
-
-  const headBoxes = detectHeadBoxesOnCanvas(canvas);
-  const nowSec = Date.now() / 1000;
+  const headBoxes = detectHeadBoxesOnCanvas(enhancedCanvas);
+  const nowMs = Date.now();
+  const nowSec = nowMs / 1000;
   const tracker = getTracker(`${userId}:${payload?.camera_id || 'cam_browser_default'}`);
   const cooldownSeconds = Number(settings?.cooldown_seconds ?? 30);
 
-  const rawDetections = tracker.assignTrackStates(headBoxes, nowSec);
-  const { trackedDetections, newEventTracks } = tracker.update(
-    rawDetections,
+  // Force synchronous Gemini call on Photo Capture for peak accuracy
+  let preferGeminiOnly = false;
+  if (forceGemini && typeof classifyWithGemini === 'function') {
+    const imageBase64 = encodeCanvasForGemini(enhancedCanvas, 768, 0.85);
+    const apiStart = performance.now();
+    try {
+      const geminiResp = await classifyWithGemini({
+        camera_id: payload?.camera_id || 'cam_browser_default',
+        camera_name: payload?.camera_name || 'Primary Webcam',
+        zone: payload?.zone || 'Local Workstation',
+        image_base64: imageBase64,
+        hint_count: headBoxes.length,
+        confidence_threshold: Math.max(0.55, Number(settings?.confidence_threshold ?? 0.58)),
+      });
+      tracker.lastGeminiLatencyMs = Math.round(performance.now() - apiStart);
+      tracker.lastGeminiTsMs = nowMs;
+      tracker.lastFrameSig = sig;
+      tracker.lastMediaPipeCount = headBoxes.length;
+      if (geminiResp?.configured === false) {
+        tracker.geminiConfigured = false;
+        tracker.geminiLastError = geminiResp.error || 'GEMINI_API_KEY not configured on server.';
+      } else if (geminiResp?.ok) {
+        tracker.lastGeminiModel = geminiResp.model || '';
+        tracker.applyGeminiResults(geminiResp.detections || [], nowMs);
+        preferGeminiOnly = true;
+      } else if (geminiResp?.error) {
+        tracker.geminiLastError = geminiResp.error;
+      }
+    } catch (err) {
+      tracker.geminiLastError = err?.message || 'Gemini Vision request failed.';
+    }
+  }
+
+  let { trackedDetections, newEventTracks } = tracker.buildTrackedDetections(
+    preferGeminiOnly ? [] : headBoxes,
     nowSec,
+    nowMs,
     cooldownSeconds
   );
 
+  // Non-blocking background Gemini Vision scheduling during live video stream
+  if (
+    !forceGemini &&
+    typeof classifyWithGemini === 'function' &&
+    tracker.shouldQueryGemini(sig, headBoxes.length, trackedDetections, nowMs)
+  ) {
+    tracker.geminiInFlight = true;
+    tracker.lastGeminiTsMs = nowMs;
+    tracker.lastFrameSig = sig;
+    tracker.lastMediaPipeCount = headBoxes.length;
+    const imageBase64 = encodeCanvasForGemini(enhancedCanvas, 768, 0.80);
+    const apiStart = performance.now();
+
+    classifyWithGemini({
+      camera_id: payload?.camera_id || 'cam_browser_default',
+      camera_name: payload?.camera_name || 'Primary Webcam',
+      zone: payload?.zone || 'Local Workstation',
+      image_base64: imageBase64,
+      hint_count: headBoxes.length,
+      confidence_threshold: Math.max(0.55, Number(settings?.confidence_threshold ?? 0.58)),
+    })
+      .then((geminiResp) => {
+        const doneAt = Date.now();
+        tracker.lastGeminiLatencyMs = Math.round(performance.now() - apiStart);
+        if (geminiResp?.configured === false) {
+          tracker.geminiConfigured = false;
+          tracker.geminiLastError =
+            geminiResp.error || 'GEMINI_API_KEY not configured on server.';
+          return;
+        }
+        if (geminiResp?.ok) {
+          tracker.lastGeminiModel = geminiResp.model || '';
+          tracker.applyGeminiResults(geminiResp.detections || [], doneAt);
+          return;
+        }
+        tracker.geminiLastError = geminiResp?.error || 'Gemini Vision request failed.';
+        if (geminiResp?.status === 429) {
+          const waitSec = Number(geminiResp.retryAfter || 6);
+          tracker.geminiBackoffUntilMs = doneAt + Math.max(4000, waitSec * 1000);
+        }
+      })
+      .catch((err) => {
+        tracker.geminiLastError = err?.message || 'Unable to reach Gemini Vision endpoint.';
+      })
+      .finally(() => {
+        tracker.geminiInFlight = false;
+      });
+  }
+
   const inferenceMs = Math.round((performance.now() - t0) * 10) / 10;
-  const helmetsNow = trackedDetections.filter((d) => !d.is_violation).length;
-  const noHelmetsNow = trackedDetections.filter((d) => d.is_violation).length;
+  const helmetsNow = trackedDetections.filter((d) => d.status === 'helmet').length;
+  const noHelmetsNow = trackedDetections.filter((d) => d.status === 'no_helmet').length;
+  const uncertainNow = trackedDetections.filter((d) => d.is_uncertain).length;
 
   return {
-    sourceCanvas: canvas,
+    sourceCanvas: rawCanvas,
     tracker,
     nowSec,
     detections: trackedDetections,
@@ -501,6 +843,13 @@ export async function runBrowserFrameAnalysis(payload, settings, userId = 'anon'
     persons: trackedDetections.length,
     helmets: helmetsNow,
     no_helmets: noHelmetsNow,
+    uncertain: uncertainNow,
     inference_ms: inferenceMs,
+    gemini_latency_ms: tracker.lastGeminiLatencyMs,
+    gemini_model: tracker.lastGeminiModel,
+    gemini_configured: tracker.geminiConfigured,
+    gemini_error: tracker.geminiLastError,
+    active_engine:
+      tracker.geminiConfigured === true ? 'gemini_vision' : 'browser_mediapipe',
   };
 }

@@ -1,6 +1,5 @@
 import math
 import os
-import random
 import threading
 import time
 import uuid
@@ -17,6 +16,7 @@ from .database import (
     get_all_settings,
     record_detection_event,
 )
+from .gemini_vision import detect_helmets_with_gemini, get_gemini_config
 from .supabase_client import storage_upload_photo
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -46,7 +46,7 @@ def _box_iou(a: Tuple[float, float, float, float], b: Tuple[float, float, float,
 
 
 class CameraObjectTracker:
-    """Deterministic IoU + centroid tracker per camera with stable demo state intervals."""
+    """Deterministic IoU + centroid tracker per camera with Gemini result caching and cooldowns."""
 
     def __init__(self, iou_threshold: float = 0.28, max_missed_seconds: float = 2.5):
         self.iou_threshold = iou_threshold
@@ -54,16 +54,21 @@ class CameraObjectTracker:
         self.next_id = 1
         self.tracks: Dict[str, Dict[str, Any]] = {}
         self.recent_violation_zones: List[Tuple[float, Tuple[float, float, float, float]]] = []
+        self.last_gemini_ts: float = 0.0
+        self.last_frame_sig: Optional[np.ndarray] = None
+        self.last_gemini_dets: List[Dict[str, Any]] = []
+        self.last_gemini_error: str = ""
+        self.backoff_until: float = 0.0
 
-    def assign_demo_classifications(
+    def assign_uncertain_tracks(
         self,
         head_boxes: List[Tuple[float, float, float, float]],
         now: float,
+        reason: str = "Awaiting Gemini Vision API classification",
     ) -> List[Dict[str, Any]]:
         """
-        Match real detected head bounding boxes to active tracks and assign/hold
-        a randomized Helmet / No-Helmet classification per track over a short interval
-        so confirmation frames and cooldown deduplication operate naturally without flickering.
+        Match real detected head bounding boxes to active tracks and label them
+        honestly as 'Uncertain' (Yellow) when no classifier (YOLO/Gemini) has verified them yet.
         """
         stale_keys = [
             tid for tid, t in self.tracks.items() if now - t["last_seen"] > self.max_missed_seconds
@@ -79,8 +84,6 @@ class CameraObjectTracker:
             if best_tid is None:
                 best_tid = f"TRK-{self.next_id}"
                 self.next_id += 1
-                is_vio = random.random() < 0.45
-                conf = round(random.uniform(0.84, 0.97), 4)
                 self.tracks[best_tid] = {
                     "box": box,
                     "last_seen": now,
@@ -88,37 +91,25 @@ class CameraObjectTracker:
                     "last_violation_logged": 0.0,
                     "counted_as_person": False,
                     "counted_state": None,
-                    "demo_is_violation": is_vio,
-                    "demo_confidence": conf,
-                    "demo_expires_at": now + random.uniform(7.0, 11.5),
                 }
-            else:
-                track = self.tracks[best_tid]
-                if "demo_expires_at" not in track or now >= track["demo_expires_at"]:
-                    track["demo_is_violation"] = random.random() < 0.45
-                    track["demo_confidence"] = round(random.uniform(0.84, 0.97), 4)
-                    track["demo_expires_at"] = now + random.uniform(7.0, 11.5)
-
             used_tids.add(best_tid)
-            track = self.tracks[best_tid]
-            is_vio = bool(track["demo_is_violation"])
-            conf = float(track["demo_confidence"])
-
             results.append(
                 {
                     "x1": box[0],
                     "y1": box[1],
                     "x2": box[2],
                     "y2": box[3],
-                    "label": "No Helmet Detected" if is_vio else "Helmet Detected",
-                    "raw_class": "random_demo_no_helmet" if is_vio else "random_demo_helmet",
-                    "is_violation": is_vio,
-                    "confidence": conf,
-                    "confidence_pct": round(conf * 100.0, 1),
+                    "status": "uncertain",
+                    "label": "Uncertain",
+                    "raw_class": "uncertain",
+                    "is_violation": False,
+                    "is_uncertain": True,
+                    "confidence": 0.0,
+                    "confidence_pct": 0.0,
+                    "reason": reason,
                     "_prematched_tid": best_tid,
                 }
             )
-
         return results
 
     def _match_track(
@@ -204,13 +195,14 @@ class CameraObjectTracker:
             det["track_id"] = best_tid
             det["consecutive_violation"] = track["consecutive_violation"]
 
-            state_label = "no_helmet" if det["is_violation"] else "helmet"
-            if not track["counted_as_person"] or (
-                track["counted_state"] != state_label and state_label == "no_helmet"
-            ):
-                track["counted_as_person"] = True
-                track["counted_state"] = state_label
-                new_event_tracks.append(det)
+            if not det.get("is_uncertain"):
+                state_label = "no_helmet" if det["is_violation"] else "helmet"
+                if not track["counted_as_person"] or (
+                    track["counted_state"] != state_label and state_label == "no_helmet"
+                ):
+                    track["counted_as_person"] = True
+                    track["counted_state"] = state_label
+                    new_event_tracks.append(det)
 
         return detections, new_event_tracks
 
@@ -244,8 +236,10 @@ class CameraObjectTracker:
 
 class HelmetDetectionEngine:
     """
-    Hybrid detection engine: uses trained Ultralytics YOLO weights when present,
-    or falls back to real OpenCV head tracking + randomized Helmet/No-Helmet demo mode.
+    Multi-backend helmet detection engine supporting:
+    1. Trained Ultralytics YOLO weights (.pt) when present.
+    2. Gemini Vision API (server-side GEMINI_API_KEY) for accurate multi-person classification.
+    3. OpenCV CLAHE head localization labeled honestly as 'Uncertain' (Yellow) when unverified.
     """
 
     def __init__(self) -> None:
@@ -349,37 +343,61 @@ class HelmetDetectionEngine:
         settings = get_all_settings(access_token=access_token, user_id=user_id)
         mode = settings.get("detection_mode", "auto")
         yolo_ready = self._status == "ready" and self._model is not None
+        gemini_cfg = get_gemini_config()
+        gemini_ready = bool(gemini_cfg["configured"])
 
-        if mode == "random_demo":
-            active_engine = "opencv_random_demo"
-            status_val = "demo_active"
+        if mode == "gemini_vision" and gemini_ready:
+            active_engine = "gemini_vision"
+            status_val = "ready"
             ready = True
-        elif yolo_ready:
+        elif yolo_ready and mode != "gemini_vision":
             active_engine = "yolo"
             status_val = "ready"
             ready = True
-        elif mode == "auto":
-            active_engine = "opencv_random_demo"
-            status_val = "demo_fallback"
+        elif mode in ("auto", "gemini_vision", "random_demo") and gemini_ready:
+            active_engine = "gemini_vision"
+            status_val = "ready"
             ready = True
-        else:
+        elif mode == "yolo_strict":
             active_engine = "none"
             status_val = self._status
             ready = False
+        else:
+            active_engine = "opencv_uncertain"
+            status_val = "gemini_key_missing"
+            ready = True
 
         return {
             "status": status_val,
             "yolo_status": self._status,
+            "gemini_configured": gemini_ready,
+            "gemini_model": gemini_cfg["model"],
             "detection_mode": mode,
             "active_engine": active_engine,
             "ready": ready,
             "configured_path": settings["model_path"],
-            "loaded_path": self._loaded_path,
-            "classes": list(self._model_classes.values()),
-            "error_detail": self._error_detail,
+            "loaded_path": (
+                self._loaded_path
+                if active_engine == "yolo"
+                else f"Gemini Vision ({gemini_cfg['model']})"
+                if active_engine == "gemini_vision"
+                else ""
+            ),
+            "classes": (
+                list(self._model_classes.values())
+                if active_engine == "yolo"
+                else ["Helmet Detected", "No Helmet Detected", "Uncertain"]
+            ),
+            "error_detail": (
+                self._error_detail
+                if mode == "yolo_strict"
+                else ""
+                if (yolo_ready or gemini_ready)
+                else "GEMINI_API_KEY is not configured on the backend. Detected heads are shown as 'Uncertain' (Yellow) until GEMINI_API_KEY or trained YOLO .pt weights are provided."
+            ),
             "setup_instructions": [
-                "Currently available: OpenCV real-time head tracking engine active when .pt weights are absent.",
-                "To switch to trained AI classification, place an Ultralytics YOLOv8 / YOLO11 helmet detection model (.pt) at 'backend/models/helmet_best.pt' or upload it in Settings.",
+                "Set GEMINI_API_KEY in backend environment variables (and optionally GEMINI_MODEL) for accurate multi-person Gemini Vision helmet classification.",
+                "Or place an Ultralytics YOLOv8 / YOLO11 helmet detection model (.pt) at 'backend/models/helmet_best.pt' or upload it in Settings.",
                 "Select 'Strict Trained YOLO (.pt) Only' in Settings if you want detection disabled when .pt weights are missing.",
             ],
         }
@@ -454,6 +472,47 @@ class HelmetDetectionEngine:
             return ("Helmet Detected", False)
         return None
 
+    @staticmethod
+    def _enhance_low_light(frame: np.ndarray) -> np.ndarray:
+        """Apply lightweight LAB-space contrast enhancement when frames are dark or flat."""
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        mean_luma = float(np.mean(gray))
+        if mean_luma >= 75.0:
+            return frame
+        lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+        l_ch, a_ch, b_ch = cv2.split(lab)
+        clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
+        l_eq = clahe.apply(l_ch)
+        merged = cv2.merge((l_eq, a_ch, b_ch))
+        return cv2.cvtColor(merged, cv2.COLOR_LAB2BGR)
+
+    @staticmethod
+    def _frame_signature(frame: np.ndarray) -> np.ndarray:
+        small = cv2.resize(frame, (16, 12))
+        return cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype(np.float32)
+
+    @staticmethod
+    def _det_color_bgr(det: Dict[str, Any]) -> Tuple[int, int, int]:
+        if det.get("is_uncertain") or det.get("status") == "uncertain":
+            return (11, 158, 245)  # Amber/Yellow #F59E0B in BGR
+        if det.get("is_violation") or det.get("status") == "no_helmet":
+            return (68, 68, 239)  # Red #EF4444 in BGR
+        return (129, 185, 16)  # Green #10B981 in BGR
+
+    def _encode_gemini_jpeg(self, frame: np.ndarray) -> bytes:
+        h, w = frame.shape[:2]
+        scale = min(1.0, 768.0 / max(1, w))
+        resized = (
+            cv2.resize(frame, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+            if scale < 1.0
+            else frame
+        )
+        enhanced = self._enhance_low_light(resized)
+        ok, buf = cv2.imencode(".jpg", enhanced, [int(cv2.IMWRITE_JPEG_QUALITY), 84])
+        if not ok:
+            raise RuntimeError("Failed to encode JPEG frame for Gemini Vision.")
+        return buf.tobytes()
+
     def _encode_annotated_jpeg(
         self,
         frame: np.ndarray,
@@ -470,7 +529,7 @@ class HelmetDetectionEngine:
             y1 = max(0, int(det["y1"] * h))
             x2 = min(w - 1, int(det["x2"] * w))
             y2 = min(h - 1, int(det["y2"] * h))
-            color = (68, 68, 239) if det["is_violation"] else (129, 185, 16)
+            color = self._det_color_bgr(det)
             cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
             label_txt = f"{det['label']} {det['confidence_pct']:.1f}%"
             (tw, th), _ = cv2.getTextSize(label_txt, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
@@ -576,9 +635,30 @@ class HelmetDetectionEngine:
                                     "confidence_pct": round(conf * 100.0, 1),
                                 }
                             )
+                elif model_info["active_engine"] == "gemini_vision":
+                    jpg_for_gemini = self._encode_gemini_jpeg(frame)
+                    head_boxes = self._detect_heads_opencv(frame)
+                    gemini_res = detect_helmets_with_gemini(
+                        image_bytes=jpg_for_gemini,
+                        mime_type="image/jpeg",
+                        hint_count=len(head_boxes),
+                        uncertain_threshold=max(0.55, conf_threshold),
+                    )
+                    if gemini_res.get("ok"):
+                        raw_detections = list(gemini_res["detections"])
+                    else:
+                        raw_detections = tracker.assign_uncertain_tracks(
+                            head_boxes,
+                            now=now,
+                            reason=str(gemini_res.get("error") or "Gemini Vision unavailable"),
+                        )
                 else:
                     head_boxes = self._detect_heads_opencv(frame)
-                    raw_detections = tracker.assign_demo_classifications(head_boxes, now=now)
+                    raw_detections = tracker.assign_uncertain_tracks(
+                        head_boxes,
+                        now=now,
+                        reason="GEMINI_API_KEY not configured",
+                    )
 
                 tracked_detections, _ = tracker.update(
                     raw_detections, now=now, cooldown_seconds=cooldown_seconds
@@ -597,14 +677,18 @@ class HelmetDetectionEngine:
         if access_token:
             storage_upload_photo(access_token, storage_path, jpg_bytes, content_type="image/jpeg")
 
-        helmets_now = sum(1 for d in tracked_detections if not d["is_violation"])
-        no_helmets_now = sum(1 for d in tracked_detections if d["is_violation"])
+        helmets_now = sum(
+            1 for d in tracked_detections if not d.get("is_violation") and not d.get("is_uncertain")
+        )
+        no_helmets_now = sum(1 for d in tracked_detections if d.get("is_violation"))
+        uncertain_now = sum(1 for d in tracked_detections if d.get("is_uncertain"))
         return {
             "filename": filename,
             "storage_path": storage_path,
             "persons": len(tracked_detections),
             "helmets": helmets_now,
             "no_helmets": no_helmets_now,
+            "uncertain": uncertain_now,
             "inference_ms": inference_ms,
             "detections": tracked_detections,
         }
@@ -618,7 +702,7 @@ class HelmetDetectionEngine:
             y1 = max(0, int(det["y1"] * h))
             x2 = min(w - 1, int(det["x2"] * w))
             y2 = min(h - 1, int(det["y2"] * h))
-            color = (68, 68, 239) if det["is_violation"] else (129, 185, 16)
+            color = self._det_color_bgr(det)
             cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
             label_txt = f"{det['label']} ({det['confidence_pct']:.1f}%)"
             (tw, th), _ = cv2.getTextSize(label_txt, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
@@ -703,10 +787,58 @@ class HelmetDetectionEngine:
                                     "confidence_pct": round(conf * 100.0, 1),
                                 }
                             )
-            else:
-                # Real OpenCV head tracking with Helmet / No-Helmet classification
+            elif model_info["active_engine"] == "gemini_vision":
                 head_boxes = self._detect_heads_opencv(frame)
-                raw_detections = tracker.assign_demo_classifications(head_boxes, now=now)
+                sig = self._frame_signature(frame)
+                diff = (
+                    float(np.mean(np.abs(sig - tracker.last_frame_sig)))
+                    if tracker.last_frame_sig is not None
+                    else 999.0
+                )
+                elapsed = now - tracker.last_gemini_ts
+                count_changed = len(head_boxes) != len(tracker.last_gemini_dets)
+                should_call = (
+                    now >= tracker.backoff_until
+                    and (
+                        tracker.last_gemini_ts == 0.0
+                        or (elapsed >= 1.2 and (count_changed or diff >= 12.0))
+                        or elapsed >= 4.0
+                    )
+                )
+
+                if should_call:
+                    jpg_bytes = self._encode_gemini_jpeg(frame)
+                    gemini_res = detect_helmets_with_gemini(
+                        image_bytes=jpg_bytes,
+                        mime_type="image/jpeg",
+                        hint_count=len(head_boxes),
+                        uncertain_threshold=max(0.55, conf_threshold),
+                    )
+                    tracker.last_gemini_ts = now
+                    tracker.last_frame_sig = sig
+                    if gemini_res.get("ok"):
+                        tracker.last_gemini_dets = list(gemini_res["detections"])
+                        tracker.last_gemini_error = ""
+                    else:
+                        tracker.last_gemini_error = str(gemini_res.get("error") or "Gemini Vision unavailable")
+                        if gemini_res.get("status_code") == 429:
+                            tracker.backoff_until = now + 8.0
+
+                if tracker.last_gemini_dets:
+                    raw_detections = [dict(d) for d in tracker.last_gemini_dets]
+                else:
+                    raw_detections = tracker.assign_uncertain_tracks(
+                        head_boxes,
+                        now=now,
+                        reason=tracker.last_gemini_error or "Awaiting Gemini Vision classification",
+                    )
+            else:
+                head_boxes = self._detect_heads_opencv(frame)
+                raw_detections = tracker.assign_uncertain_tracks(
+                    head_boxes,
+                    now=now,
+                    reason="GEMINI_API_KEY not configured on backend",
+                )
 
             inference_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
@@ -715,8 +847,10 @@ class HelmetDetectionEngine:
             )
 
             if new_event_tracks and access_token and user_id:
-                ev_helmets = sum(1 for d in new_event_tracks if not d["is_violation"])
-                ev_no_helmets = sum(1 for d in new_event_tracks if d["is_violation"])
+                ev_helmets = sum(
+                    1 for d in new_event_tracks if not d.get("is_violation") and not d.get("is_uncertain")
+                )
+                ev_no_helmets = sum(1 for d in new_event_tracks if d.get("is_violation"))
                 avg_conf = sum(d["confidence"] for d in new_event_tracks) / len(new_event_tracks)
                 record_detection_event(
                     camera_id=camera_id,
@@ -733,7 +867,7 @@ class HelmetDetectionEngine:
             new_notifications: List[Dict[str, Any]] = []
 
             for det in tracked_detections:
-                if not det["is_violation"]:
+                if det.get("is_uncertain") or not det.get("is_violation"):
                     continue
                 if det.get("consecutive_violation", 0) < confirm_frames:
                     continue
@@ -776,8 +910,11 @@ class HelmetDetectionEngine:
                         )
                         new_notifications.append(ntf)
 
-            helmets_now = sum(1 for d in tracked_detections if not d["is_violation"])
-            no_helmets_now = sum(1 for d in tracked_detections if d["is_violation"])
+            helmets_now = sum(
+                1 for d in tracked_detections if not d.get("is_violation") and not d.get("is_uncertain")
+            )
+            no_helmets_now = sum(1 for d in tracked_detections if d.get("is_violation"))
+            uncertain_now = sum(1 for d in tracked_detections if d.get("is_uncertain"))
 
             return {
                 "ready": True,
@@ -786,6 +923,7 @@ class HelmetDetectionEngine:
                 "persons": len(tracked_detections),
                 "helmets": helmets_now,
                 "no_helmets": no_helmets_now,
+                "uncertain": uncertain_now,
                 "inference_ms": inference_ms,
                 "new_violations": new_violations,
                 "new_notifications": new_notifications,

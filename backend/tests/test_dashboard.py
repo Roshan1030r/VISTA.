@@ -10,7 +10,7 @@ import numpy as np
 import torch
 from fastapi.testclient import TestClient
 
-from backend import cameras, database, storage, vision
+from backend import cameras, database, gemini_vision, storage, vision
 from backend.main import app
 from backend.tests.fake_supabase import FakeSupabaseHarness
 
@@ -115,7 +115,8 @@ class TestVistaDashboardAndSupabaseStorage(unittest.TestCase):
         self.assertEqual(ms_auto.status_code, 200)
         auto_body = ms_auto.json()
         self.assertTrue(auto_body["ready"])
-        self.assertEqual(auto_body["active_engine"], "opencv_random_demo")
+        self.assertIn(auto_body["active_engine"], ("opencv_uncertain", "gemini_vision"))
+        self.assertNotEqual(auto_body["active_engine"], "opencv_random_demo")
 
         # Strict YOLO mode blocks detection when .pt weights are missing
         self.client.put("/api/settings", json={"detection_mode": "yolo_strict"})
@@ -163,9 +164,108 @@ class TestVistaDashboardAndSupabaseStorage(unittest.TestCase):
         self.assertEqual(res.status_code, 200)
         data = res.json()
         self.assertTrue(data["ready"])
-        self.assertEqual(data["active_engine"], "opencv_random_demo")
+        self.assertEqual(data["active_engine"], "opencv_uncertain")
         self.assertGreaterEqual(data["persons"], 1)
-        self.assertIn(data["detections"][0]["label"], ("Helmet Detected", "No Helmet Detected"))
+        self.assertEqual(data["detections"][0]["label"], "Uncertain")
+        self.assertTrue(data["detections"][0]["is_uncertain"])
+        self.assertFalse(data["detections"][0]["is_violation"])
+
+    def test_gemini_vision_multi_person_and_uncertain_safety(self):
+        # Unauthenticated /api/detect-helmets must return 401
+        unauth = self.client.post(
+            "/api/detect-helmets",
+            json={
+                "camera_id": "cam_browser_default",
+                "camera_name": "Primary Webcam",
+                "image_base64": self._dummy_b64_frame(),
+            },
+        )
+        self.assertEqual(unauth.status_code, 401)
+
+        # Low-confidence helmet/no_helmet MUST downgrade to Uncertain (Yellow)
+        normalized = gemini_vision.normalize_gemini_detections(
+            [
+                {
+                    "classification": "no_helmet_detected",
+                    "confidence": 0.42,
+                    "helmet_color": "none",
+                    "reason": "Blurry shadow over head",
+                    "box_2d": [100, 100, 280, 250],
+                },
+                {
+                    "classification": "helmet_detected",
+                    "confidence": 0.95,
+                    "helmet_color": "yellow",
+                    "reason": "Yellow hard hat clearly visible",
+                    "box_2d": [100, 350, 280, 500],
+                },
+                {
+                    "classification": "no_helmet_detected",
+                    "confidence": 0.91,
+                    "helmet_color": "none",
+                    "reason": "Bare head clearly visible",
+                    "box_2d": [100, 620, 280, 770],
+                },
+            ],
+            uncertain_threshold=0.58,
+        )
+        self.assertEqual(len(normalized), 3)
+        by_cls = {d["label"]: d for d in normalized}
+        self.assertIn("Helmet Detected", by_cls)
+        self.assertIn("No Helmet Detected", by_cls)
+        self.assertIn("Uncertain", by_cls)
+        self.assertTrue(by_cls["Uncertain"]["is_uncertain"])
+        self.assertFalse(by_cls["Uncertain"]["is_violation"])
+
+        self._authenticate()
+        b64_frame = self._dummy_b64_frame()
+
+        mock_gemini_resp = {
+            "ok": True,
+            "model": "gemini-3.5-flash-lite",
+            "detections": normalized,
+        }
+        with patch.dict("os.environ", {"GEMINI_API_KEY": "test-server-secret-never-exposed"}), \
+             patch("backend.main.detect_helmets_with_gemini", return_value=mock_gemini_resp), \
+             patch("backend.vision.detect_helmets_with_gemini", return_value=mock_gemini_resp):
+
+            st = self.client.get("/api/gemini-status")
+            self.assertEqual(st.status_code, 200)
+            st_json = st.json()
+            self.assertTrue(st_json["configured"])
+            self.assertNotIn("test-server-secret", st.text)
+
+            dh = self.client.post(
+                "/api/detect-helmets",
+                json={
+                    "camera_id": "cam_browser_default",
+                    "camera_name": "Primary Webcam",
+                    "image_base64": b64_frame,
+                },
+            )
+            self.assertEqual(dh.status_code, 200)
+            dh_json = dh.json()
+            self.assertEqual(dh_json["persons"], 3)
+            self.assertEqual(dh_json["helmets"], 1)
+            self.assertEqual(dh_json["no_helmets"], 1)
+            self.assertEqual(dh_json["uncertain"], 1)
+
+            # Live frame detection confirms only the Red No-Helmet track logs a violation
+            vios = []
+            for _ in range(3):
+                fr = self.client.post(
+                    "/api/detection/frame",
+                    json={
+                        "camera_id": "cam_browser_default",
+                        "camera_name": "Primary Webcam",
+                        "zone": "Safety Bay",
+                        "image_base64": b64_frame,
+                    },
+                )
+                self.assertEqual(fr.status_code, 200)
+                self.assertEqual(fr.json()["active_engine"], "gemini_vision")
+                vios.extend(fr.json()["new_violations"])
+            self.assertEqual(len(vios), 1)
 
     def test_websocket_detect_photo_storage_and_recordings(self):
         uid = self._authenticate()
