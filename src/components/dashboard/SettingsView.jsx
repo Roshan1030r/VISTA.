@@ -166,7 +166,7 @@ export default function SettingsView({
                 {modelStatus?.active_engine === 'yolo'
                   ? 'Trained Ultralytics YOLO'
                   : modelStatus?.active_engine === 'gemini_vision'
-                    ? `Gemini Vision API (${modelStatus.gemini_model || 'gemini-3.5-flash-lite'})`
+                    ? `Gemini Vision API (${modelStatus.gemini_model || 'gemini-flash-lite-latest'})`
                     : modelStatus?.active_engine === 'browser_mediapipe'
                       ? 'MediaPipe Tracker (Uncertain until GEMINI_API_KEY set)'
                       : modelStatus?.active_engine === 'opencv_uncertain'
@@ -178,7 +178,7 @@ export default function SettingsView({
               <span className="detail-k">Gemini API Key (Server)</span>
               <span className="detail-v detail-v--mono">
                 {modelStatus?.gemini_configured
-                  ? `Configured (${modelStatus.gemini_model || 'gemini-3.5-flash-lite'})`
+                  ? `Configured (${modelStatus.gemini_model || 'gemini-flash-lite-latest'})`
                   : 'Not Configured (Set GEMINI_API_KEY in server env)'}
               </span>
             </div>

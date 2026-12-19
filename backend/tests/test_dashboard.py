@@ -152,15 +152,16 @@ class TestVistaDashboardAndSupabaseStorage(unittest.TestCase):
         self.assertTrue(hero_img.exists())
         b64_real = "data:image/jpeg;base64," + base64.b64encode(hero_img.read_bytes()).decode("ascii")
 
-        res = self.client.post(
-            "/api/detection/frame",
-            json={
-                "camera_id": "cam_browser_default",
-                "camera_name": "Primary Webcam",
-                "zone": "Local Workstation",
-                "image_base64": b64_real,
-            },
-        )
+        with patch.dict("os.environ", {"GEMINI_API_KEY": ""}, clear=False):
+            res = self.client.post(
+                "/api/detection/frame",
+                json={
+                    "camera_id": "cam_browser_default",
+                    "camera_name": "Primary Webcam",
+                    "zone": "Local Workstation",
+                    "image_base64": b64_real,
+                },
+            )
         self.assertEqual(res.status_code, 200)
         data = res.json()
         self.assertTrue(data["ready"])

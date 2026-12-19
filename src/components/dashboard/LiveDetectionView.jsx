@@ -186,19 +186,30 @@ export default function LiveDetectionView({
       const boxW = Math.max(8, (det.x2 - det.x1) * vw);
       const boxH = Math.max(8, (det.y2 - det.y1) * vh);
 
-      const isUncertain = Boolean(det.is_uncertain) || det.status === 'uncertain';
-      const isVio = !isUncertain && Boolean(det.is_violation);
-      const borderColor = isUncertain ? '#F59E0B' : isVio ? '#EF4444' : '#10B981';
-      const fillTint = isUncertain
-        ? 'rgba(245, 158, 11, 0.14)'
-        : isVio
-          ? 'rgba(239, 68, 68, 0.12)'
-          : 'rgba(16, 185, 129, 0.10)';
-      const pillBg = isUncertain
-        ? 'rgba(245, 158, 11, 0.96)'
-        : isVio
-          ? 'rgba(220, 38, 38, 0.94)'
-          : 'rgba(5, 150, 105, 0.94)';
+      const isScanning = det.label === 'Scanning...';
+      const isUncertain = !isScanning && (Boolean(det.is_uncertain) || det.status === 'uncertain');
+      const isVio = !isScanning && !isUncertain && Boolean(det.is_violation);
+      const borderColor = isScanning
+        ? '#38BDF8'
+        : isUncertain
+          ? '#F59E0B'
+          : isVio
+            ? '#EF4444'
+            : '#10B981';
+      const fillTint = isScanning
+        ? 'rgba(56, 189, 248, 0.12)'
+        : isUncertain
+          ? 'rgba(245, 158, 11, 0.14)'
+          : isVio
+            ? 'rgba(239, 68, 68, 0.12)'
+            : 'rgba(16, 185, 129, 0.10)';
+      const pillBg = isScanning
+        ? 'rgba(2, 132, 199, 0.94)'
+        : isUncertain
+          ? 'rgba(245, 158, 11, 0.96)'
+          : isVio
+            ? 'rgba(220, 38, 38, 0.94)'
+            : 'rgba(5, 150, 105, 0.94)';
       const pillText = isUncertain ? '#111827' : '#FFFFFF';
 
       // Subtle fill inside bounding box

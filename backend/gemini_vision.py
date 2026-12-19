@@ -7,8 +7,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
-DEFAULT_PRIMARY_MODEL = "gemini-3.5-flash-lite"
-FALLBACK_MODELS = ("gemini-3.5-flash-lite", "gemini-3.8-flash")
+DEFAULT_PRIMARY_MODEL = "gemini-flash-lite-latest"
+FALLBACK_MODELS = ("gemini-flash-lite-latest", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite")
 MIN_USER_INTERVAL_SECONDS = 0.45
 
 HELMET_RESPONSE_SCHEMA: Dict[str, Any] = {
@@ -40,15 +40,15 @@ HELMET_RESPONSE_SCHEMA: Dict[str, Any] = {
 
 HELMET_SYSTEM_PROMPT = "\n".join(
     [
-        "You are an industrial safety computer vision inspector specializing in real-time helmet detection.",
-        "Inspect EVERY visible person in the image simultaneously — foreground, background, side profile, facing away, dim lighting, harsh backlight, and distant workers.",
+        "You are an expert industrial & road safety computer vision inspector specializing in real-time helmet detection.",
+        "Inspect EVERY visible person in the image simultaneously — foreground, background, indoor webcam, outdoor CCTV, side profile, facing away, dim lighting, harsh backlight, and distant workers.",
         "For each person, tightly locate ONLY their head/helmet region as box_2d = [ymin, xmin, ymax, xmax] normalized as integers 0..1000.",
-        "Classify strictly based on visible visual evidence:",
-        '- "helmet_detected": Any protective hard hat or helmet of ANY color (yellow, white, red, blue, orange, green, black, grey, pink, silver, matte or glossy), including construction hard hats, bump caps, industrial safety helmets, cycling, climbing, or open/full-face motorcycle helmets.',
-        '- "no_helmet_detected": Clearly bare head, visible hair/scalp, bald head, baseball cap, beanie, knit hat, hoodie, fabric scarf, turban, sun hat, or headphones with NO rigid protective helmet shell.',
-        '- "uncertain": Head is cropped, heavily blurred, too tiny/far to inspect, obscured by shadows/glare/objects/hands, or headwear is ambiguous so you cannot reliably distinguish a protective helmet from a cap/hat/hair.',
-        'Never guess when unclear — choose "uncertain" with lower confidence (< 0.65).',
-        'Keep helmet_color short (e.g. "yellow", "white", "black", "none", "unknown") and reason factual under 10 words.',
+        "Classify decisively based on visible evidence:",
+        '- "helmet_detected": ANY protective helmet or hard hat of ANY color (black, matte black, white, yellow, red, blue, orange, green, grey, pink, silver, multi-color), including motorcycle helmets (full-face, open-face, half-shell, visor up or down), cycling helmets, climbing helmets, bump caps, and construction hard hats — even if worn indoors in front of a webcam or under dim lighting.',
+        '- "no_helmet_detected": Clearly bare head, visible hair/scalp, bald head, baseball cap, beanie, knit hat, hoodie, scarf, turban, sun hat, or headphones with NO rigid protective helmet shell.',
+        '- "uncertain": ONLY if the head is severely cropped out, extremely motion-blurred into unrecognizable pixels, heavily blocked by a foreground object, or genuinely impossible to tell whether it is a hard shell helmet or a soft cap.',
+        'Do NOT mark a clearly visible helmet as "uncertain" just because it is dark-colored, indoors, slightly tilted, or partially backlit — classify it as "helmet_detected".',
+        'Keep helmet_color short (e.g. "black", "yellow", "white", "red", "blue", "none", "unknown") and reason factual under 10 words.',
         'If no person is visible, return {"people": []}.',
     ]
 )
@@ -62,7 +62,7 @@ def _get_client() -> httpx.Client:
     global _http_client
     with _lock:
         if _http_client is None or _http_client.is_closed:
-            _http_client = httpx.Client(timeout=15.0)
+            _http_client = httpx.Client(timeout=9.0)
         return _http_client
 
 
@@ -110,9 +110,9 @@ def _box_iou(a: Dict[str, float], b: Dict[str, float]) -> float:
 
 def normalize_gemini_detections(
     people: Any,
-    uncertain_threshold: float = 0.58,
+    uncertain_threshold: float = 0.50,
 ) -> List[Dict[str, Any]]:
-    threshold = max(0.45, min(0.85, float(uncertain_threshold or 0.58)))
+    threshold = max(0.40, min(0.85, float(uncertain_threshold or 0.50)))
     items: List[Dict[str, Any]] = []
     if not isinstance(people, list):
         return items
@@ -275,19 +275,6 @@ def detect_helmets_with_gemini(
             if resp.status_code != 200:
                 last_status = resp.status_code
                 body_lower = resp.text.lower()
-                if resp.status_code == 429:
-                    return {
-                        "ok": False,
-                        "status_code": 429,
-                        "error": "Gemini API rate limit reached. Backing off automatically.",
-                        "retry_after": resp.headers.get("retry-after", "5"),
-                        "detections": [],
-                    }
-                if resp.status_code == 400 and use_thinking and "thinking" in body_lower:
-                    continue
-                if resp.status_code == 404 or "not found" in body_lower or "not supported" in body_lower:
-                    last_error = f"Gemini model '{model}' is unavailable."
-                    break
                 if resp.status_code in (401, 403):
                     return {
                         "ok": False,
@@ -295,6 +282,14 @@ def detect_helmets_with_gemini(
                         "error": "Gemini API key was rejected by Google AI. Verify GEMINI_API_KEY in backend environment variables.",
                         "detections": [],
                     }
+                if resp.status_code == 400 and use_thinking and "thinking" in body_lower:
+                    continue
+                if resp.status_code == 429:
+                    last_error = f"Gemini rate limit reached on model '{model}'."
+                    break
+                if resp.status_code in (404, 500, 502, 503, 504) or "not found" in body_lower or "not supported" in body_lower or "overload" in body_lower:
+                    last_error = f"Gemini model '{model}' temporarily unavailable (HTTP {resp.status_code})."
+                    break
                 last_error = f"Gemini API error (HTTP {resp.status_code})."
                 break
 

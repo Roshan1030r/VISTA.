@@ -11,8 +11,8 @@ const ALLOWED_ORIGINS = new Set([
   'http://127.0.0.1:4173',
 ]);
 
-const DEFAULT_PRIMARY_MODEL = 'gemini-3.5-flash-lite';
-const FALLBACK_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.8-flash'];
+const DEFAULT_PRIMARY_MODEL = 'gemini-flash-lite-latest';
+const FALLBACK_MODELS = ['gemini-flash-lite-latest', 'gemini-3.1-flash-lite', 'gemini-3.5-flash-lite'];
 const MAX_IMAGE_BYTES = 2.5 * 1024 * 1024;
 const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const MIN_USER_INTERVAL_MS = 450;
@@ -48,15 +48,15 @@ export const HELMET_RESPONSE_SCHEMA = {
 };
 
 export const HELMET_SYSTEM_PROMPT = [
-  'You are an industrial safety computer vision inspector specializing in real-time helmet detection.',
-  'Inspect EVERY visible person in the image simultaneously — foreground, background, side profile, facing away, dim lighting, harsh backlight, and distant workers.',
+  'You are an expert industrial & road safety computer vision inspector specializing in real-time helmet detection.',
+  'Inspect EVERY visible person in the image simultaneously — foreground, background, indoor webcam, outdoor CCTV, side profile, facing away, dim lighting, harsh backlight, and distant workers.',
   'For each person, tightly locate ONLY their head/helmet region as box_2d = [ymin, xmin, ymax, xmax] normalized as integers 0..1000.',
-  'Classify strictly based on visible visual evidence:',
-  '- "helmet_detected": Any protective hard hat or helmet of ANY color (yellow, white, red, blue, orange, green, black, grey, pink, silver, matte or glossy), including construction hard hats, bump caps, industrial safety helmets, cycling, climbing, or open/full-face motorcycle helmets.',
-  '- "no_helmet_detected": Clearly bare head, visible hair/scalp, bald head, baseball cap, beanie, knit hat, hoodie, fabric scarf, turban, sun hat, or headphones with NO rigid protective helmet shell.',
-  '- "uncertain": Head is cropped, heavily blurred, too tiny/far to inspect, obscured by shadows/glare/objects/hands, or headwear is ambiguous so you cannot reliably distinguish a protective helmet from a cap/hat/hair.',
-  'Never guess when unclear — choose "uncertain" with lower confidence (< 0.65).',
-  'Keep helmet_color short (e.g. "yellow", "white", "black", "none", "unknown") and reason factual under 10 words.',
+  'Classify decisively based on visible evidence:',
+  '- "helmet_detected": ANY protective helmet or hard hat of ANY color (black, matte black, white, yellow, red, blue, orange, green, grey, pink, silver, multi-color), including motorcycle helmets (full-face, open-face, half-shell, visor up or down), cycling helmets, climbing helmets, bump caps, and construction hard hats — even if worn indoors in front of a webcam or under dim lighting.',
+  '- "no_helmet_detected": Clearly bare head, visible hair/scalp, bald head, baseball cap, beanie, knit hat, hoodie, scarf, turban, sun hat, or headphones with NO rigid protective helmet shell.',
+  '- "uncertain": ONLY if the head is severely cropped out, extremely motion-blurred into unrecognizable pixels, heavily blocked by a foreground object, or genuinely impossible to tell whether it is a hard shell helmet or a soft cap.',
+  'Do NOT mark a clearly visible helmet as "uncertain" just because it is dark-colored, indoors, slightly tilted, or partially backlit — classify it as "helmet_detected".',
+  'Keep helmet_color short (e.g. "black", "yellow", "white", "red", "blue", "none", "unknown") and reason factual under 10 words.',
   'If no person is visible, return {"people": []}.',
 ].join('\n');
 
@@ -208,8 +208,8 @@ function boxIou(a, b) {
   return inter / (areaA + areaB - inter);
 }
 
-export function normalizeGeminiDetections(people, uncertainThreshold = 0.58) {
-  const threshold = Math.max(0.45, Math.min(0.85, Number(uncertainThreshold) || 0.58));
+export function normalizeGeminiDetections(people, uncertainThreshold = 0.5) {
+  const threshold = Math.max(0.4, Math.min(0.85, Number(uncertainThreshold) || 0.5));
   const items = [];
 
   for (const person of Array.isArray(people) ? people : []) {
@@ -327,7 +327,7 @@ export async function callGeminiHelmetApi({
   for (const model of models) {
     for (const useThinkingCfg of [true, false]) {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 14_000);
+      const timer = setTimeout(() => controller.abort(), 8500);
       try {
         const resp = await fetch(
           `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
@@ -350,24 +350,33 @@ export async function callGeminiHelmetApi({
           lastStatus = resp.status;
           const lower = errText.toLowerCase();
 
-          if (resp.status === 429) {
-            retryAfter = resp.headers.get('retry-after') || '5';
-            lastError = 'Gemini API rate limit reached. Backing off automatically.';
-            return { ok: false, status: 429, error: lastError, retryAfter };
-          }
-          if (resp.status === 400 && useThinkingCfg && lower.includes('thinking')) {
-            continue;
-          }
-          if (resp.status === 404 || lower.includes('not found') || lower.includes('not supported')) {
-            lastError = `Gemini model '${model}' is unavailable.`;
-            break; // try next fallback model
-          }
           if (resp.status === 401 || resp.status === 403) {
             return {
               ok: false,
               status: 502,
               error: 'Gemini API key was rejected by Google AI. Verify GEMINI_API_KEY in server environment variables.',
             };
+          }
+          if (resp.status === 400 && useThinkingCfg && lower.includes('thinking')) {
+            continue;
+          }
+          if (resp.status === 429) {
+            retryAfter = resp.headers.get('retry-after') || '5';
+            lastError = 'Gemini API rate limit reached on model ' + model + '.';
+            break; // try backup model before surfacing 429
+          }
+          if (
+            resp.status === 404 ||
+            resp.status === 500 ||
+            resp.status === 502 ||
+            resp.status === 503 ||
+            resp.status === 504 ||
+            lower.includes('not found') ||
+            lower.includes('not supported') ||
+            lower.includes('overload')
+          ) {
+            lastError = `Gemini model '${model}' temporarily unavailable (HTTP ${resp.status}).`;
+            break; // fail over to next backup model immediately
           }
           lastError = `Gemini API error (HTTP ${resp.status}).`;
           break;

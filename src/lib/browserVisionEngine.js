@@ -19,11 +19,13 @@ const OBJECT_MODEL_PATH = '/mediapipe/models/efficientdet_lite0.tflite';
 
 const SIG_W = 16;
 const SIG_H = 12;
-const GEMINI_MIN_CHANGE_INTERVAL_MS = 1100;
-const GEMINI_UNCERTAIN_RETRY_MS = 2800;
-const GEMINI_STATIC_RECHECK_MS = 4500;
-const GEMINI_EMPTY_RECHECK_MS = 6500;
-const GEMINI_FRAME_DIFF_THRESHOLD = 11.0;
+const GEMINI_MIN_CHANGE_INTERVAL_MS = 900;
+const GEMINI_UNCERTAIN_RETRY_MS = 1800;
+const GEMINI_STATIC_RECHECK_MS = 3800;
+const GEMINI_EMPTY_RECHECK_MS = 4500;
+const GEMINI_FRAME_DIFF_THRESHOLD = 9.0;
+const VERIFIED_STATE_TTL_MS = 22_000;
+const GEMINI_FRESH_LIST_TTL_MS = 18_000;
 
 let _visionInitPromise = null;
 let _faceDetector = null;
@@ -151,7 +153,7 @@ function signatureDiff(a, b) {
  * so MediaPipe & Gemini detect helmets accurately even in dim or backlit environments.
  */
 function prepareEnhancedCanvas(sourceCanvas, meanLuma) {
-  if (meanLuma >= 78) {
+  if (meanLuma >= 58) {
     return sourceCanvas;
   }
   if (!_workCanvas) {
@@ -162,8 +164,9 @@ function prepareEnhancedCanvas(sourceCanvas, meanLuma) {
   _workCanvas.width = w;
   _workCanvas.height = h;
   const ctx = _workCanvas.getContext('2d');
-  const gain = meanLuma < 45 ? 1.55 : 1.28;
-  ctx.filter = `brightness(${gain.toFixed(2)}) contrast(1.18)`;
+  // Gentle lift only for truly dim scenes so dark/glossy helmets never wash out
+  const gain = meanLuma < 36 ? 1.24 : 1.12;
+  ctx.filter = `brightness(${gain.toFixed(2)}) contrast(1.10)`;
   ctx.drawImage(sourceCanvas, 0, 0, w, h);
   ctx.filter = 'none';
   return _workCanvas;
@@ -186,7 +189,7 @@ export function encodeCanvasForGemini(sourceCanvas, maxWidth = 768, quality = 0.
 }
 
 class BrowserCameraTracker {
-  constructor(iouThreshold = 0.28, maxMissedSeconds = 2.5) {
+  constructor(iouThreshold = 0.18, maxMissedSeconds = 3.5) {
     this.iouThreshold = iouThreshold;
     this.maxMissedSeconds = maxMissedSeconds;
     this.nextId = 1;
@@ -231,7 +234,7 @@ class BrowserCameraTracker {
     if (!bestTid) {
       const cx = (box.x1 + box.x2) / 2;
       const cy = (box.y1 + box.y2) / 2;
-      let bestDist = 0.16;
+      let bestDist = 0.24;
       for (const [tid, track] of this.tracks.entries()) {
         if (excluded.has(tid)) continue;
         const tcx = (track.box.x1 + track.box.x2) / 2;
@@ -266,7 +269,7 @@ class BrowserCameraTracker {
         const gcx = (gd.x1 + gd.x2) / 2;
         const gcy = (gd.y1 + gd.y2) / 2;
         const dist = Math.hypot(cx - gcx, cy - gcy);
-        const score = iou >= 0.15 ? iou + 0.5 : dist < 0.18 ? 0.45 - dist : 0;
+        const score = iou >= 0.08 ? iou + 0.6 : dist < 0.26 ? 0.55 - dist : 0;
         if (score > bestScore) {
           bestScore = score;
           bestIdx = i;
@@ -298,7 +301,7 @@ class BrowserCameraTracker {
     const trackedDetections = [];
     const newEventTracks = [];
 
-    const geminiFresh = nowMs - this.lastGeminiDetsTsMs < 9000;
+    const geminiFresh = nowMs - this.lastGeminiDetsTsMs < GEMINI_FRESH_LIST_TTL_MS;
 
     // 1. Match each MediaPipe head box onto a smooth persistent track
     for (const box of headBoxes) {
@@ -346,7 +349,7 @@ class BrowserCameraTracker {
             (track.box.x1 + track.box.x2) / 2 - (gd.x1 + gd.x2) / 2,
             (track.box.y1 + track.box.y2) / 2 - (gd.y1 + gd.y2) / 2
           );
-          const score = iou >= 0.15 ? iou + 0.5 : dist < 0.18 ? 0.45 - dist : 0;
+          const score = iou >= 0.08 ? iou + 0.6 : dist < 0.26 ? 0.55 - dist : 0;
           if (score > bestScore) {
             bestScore = score;
             bestIdx = i;
@@ -366,16 +369,20 @@ class BrowserCameraTracker {
       }
 
       const verifiedFresh =
-        track.verifiedAtMs > 0 && nowMs - track.verifiedAtMs < 9500;
+        track.verifiedAtMs > 0 && nowMs - track.verifiedAtMs < VERIFIED_STATE_TTL_MS;
       const status = verifiedFresh ? track.verifiedStatus : 'uncertain';
       const isVio = status === 'no_helmet';
       const isUncertain = status !== 'helmet' && status !== 'no_helmet';
+      const waitingFirstScan =
+        isUncertain && this.lastGeminiDetsTsMs === 0 && !this.geminiLastError;
       const label =
         status === 'helmet'
           ? 'Helmet Detected'
           : status === 'no_helmet'
             ? 'No Helmet Detected'
-            : 'Uncertain';
+            : waitingFirstScan
+              ? 'Scanning...'
+              : 'Uncertain';
       const conf = verifiedFresh ? Number(track.verifiedConfidence || 0) : 0;
       const confPct = verifiedFresh ? Number(track.verifiedConfidencePct || 0) : 0;
 
@@ -417,11 +424,21 @@ class BrowserCameraTracker {
     }
 
     // 2. Include any people found directly by Gemini Vision that MediaPipe missed
-    //    (e.g., far-away workers, back-turned angles, full-face helmets covering faces)
+    //    (e.g., far-away workers, back-turned angles, full-face helmets covering faces).
+    //    Skip duplicates close to an already-matched MediaPipe track to prevent double-counting.
     if (geminiFresh) {
       for (let i = 0; i < this.lastGeminiDets.length; i += 1) {
         if (matchedGeminiIdx.has(i)) continue;
         const gd = this.lastGeminiDets[i];
+        const gcx = (gd.x1 + gd.x2) / 2;
+        const gcy = (gd.y1 + gd.y2) / 2;
+        const overlapsExisting = trackedDetections.some((existing) => {
+          const ecx = (existing.x1 + existing.x2) / 2;
+          const ecy = (existing.y1 + existing.y2) / 2;
+          return boxIou(gd, existing) >= 0.12 || Math.hypot(gcx - ecx, gcy - ecy) < 0.22;
+        });
+        if (overlapsExisting) continue;
+
         let tid = this._matchTrack(gd, matchedTracks);
         if (!tid) {
           tid = `TRK-${this.nextId}`;
@@ -511,8 +528,13 @@ class BrowserCameraTracker {
     const track = this.tracks.get(tid);
     if (!track) return false;
     if (nowSec - track.lastViolationLogged < cooldownSeconds) return false;
+    const cx = (box.x1 + box.x2) / 2;
+    const cy = (box.y1 + box.y2) / 2;
     for (const prev of this.recentViolationZones) {
-      if (nowSec - prev.ts < cooldownSeconds && boxIou(box, prev.box) > 0.45) {
+      if (nowSec - prev.ts >= cooldownSeconds) continue;
+      const pcx = (prev.box.x1 + prev.box.x2) / 2;
+      const pcy = (prev.box.y1 + prev.box.y2) / 2;
+      if (boxIou(box, prev.box) > 0.25 || Math.hypot(cx - pcx, cy - pcy) < 0.22) {
         return false;
       }
     }
@@ -752,7 +774,7 @@ export async function runBrowserFrameAnalysis(
         zone: payload?.zone || 'Local Workstation',
         image_base64: imageBase64,
         hint_count: headBoxes.length,
-        confidence_threshold: Math.max(0.55, Number(settings?.confidence_threshold ?? 0.58)),
+        confidence_threshold: Math.max(0.45, Number(settings?.confidence_threshold ?? 0.5)),
       });
       tracker.lastGeminiLatencyMs = Math.round(performance.now() - apiStart);
       tracker.lastGeminiTsMs = nowMs;
@@ -790,7 +812,7 @@ export async function runBrowserFrameAnalysis(
     tracker.lastGeminiTsMs = nowMs;
     tracker.lastFrameSig = sig;
     tracker.lastMediaPipeCount = headBoxes.length;
-    const imageBase64 = encodeCanvasForGemini(enhancedCanvas, 768, 0.80);
+    const imageBase64 = encodeCanvasForGemini(enhancedCanvas, 640, 0.78);
     const apiStart = performance.now();
 
     classifyWithGemini({
@@ -799,7 +821,7 @@ export async function runBrowserFrameAnalysis(
       zone: payload?.zone || 'Local Workstation',
       image_base64: imageBase64,
       hint_count: headBoxes.length,
-      confidence_threshold: Math.max(0.55, Number(settings?.confidence_threshold ?? 0.58)),
+      confidence_threshold: Math.max(0.45, Number(settings?.confidence_threshold ?? 0.5)),
     })
       .then((geminiResp) => {
         const doneAt = Date.now();

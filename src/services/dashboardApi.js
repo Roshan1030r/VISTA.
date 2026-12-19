@@ -44,7 +44,7 @@ const _signedDownloadCache = new Map();
 const _localRecordingUrlCache = new Map();
 let _cachedSettings = { ...DEFAULT_SETTINGS };
 let _aiServerReachable = null;
-let _geminiStatusCache = { checkedAt: 0, configured: false, model: 'gemini-3.5-flash-lite', message: '' };
+let _geminiStatusCache = { checkedAt: 0, configured: false, model: 'gemini-flash-lite-latest', message: '' };
 
 const GEMINI_API_BASE = rawApiBase
   ? rawApiBase.endsWith('/api')
@@ -70,7 +70,7 @@ export async function getGeminiStatus(forceRefresh = false) {
     _geminiStatusCache = {
       checkedAt: now,
       configured: Boolean(data?.configured),
-      model: String(data?.model || 'gemini-3.5-flash-lite'),
+      model: String(data?.model || 'gemini-flash-lite-latest'),
       message: String(data?.message || ''),
     };
   } catch {
@@ -157,7 +157,7 @@ function buildBrowserModelStatus(settings = _cachedSettings, geminiInfo = _gemin
       status: 'strict_yolo_offline',
       yolo_status: 'offline',
       gemini_configured: geminiReady,
-      gemini_model: geminiInfo?.model || 'gemini-3.5-flash-lite',
+      gemini_model: geminiInfo?.model || 'gemini-flash-lite-latest',
       detection_mode: mode,
       active_engine: 'none',
       configured_path: configuredPath,
@@ -178,11 +178,11 @@ function buildBrowserModelStatus(settings = _cachedSettings, geminiInfo = _gemin
       status: 'ready',
       yolo_status: 'gemini_vision',
       gemini_configured: true,
-      gemini_model: geminiInfo?.model || 'gemini-3.5-flash-lite',
+      gemini_model: geminiInfo?.model || 'gemini-flash-lite-latest',
       detection_mode: mode,
       active_engine: 'gemini_vision',
       configured_path: configuredPath,
-      loaded_path: `Gemini Vision (${geminiInfo?.model || 'gemini-3.5-flash-lite'}) + MediaPipe Tracker`,
+      loaded_path: `Gemini Vision (${geminiInfo?.model || 'gemini-flash-lite-latest'}) + MediaPipe Tracker`,
       classes: ['Helmet Detected', 'No Helmet Detected', 'Uncertain'],
       error_detail: '',
       setup_instructions: [
@@ -198,7 +198,7 @@ function buildBrowserModelStatus(settings = _cachedSettings, geminiInfo = _gemin
     status: 'gemini_key_missing',
     yolo_status: 'gemini_missing',
     gemini_configured: false,
-    gemini_model: geminiInfo?.model || 'gemini-3.5-flash-lite',
+    gemini_model: geminiInfo?.model || 'gemini-flash-lite-latest',
     detection_mode: mode,
     active_engine: 'browser_mediapipe',
     configured_path: configuredPath,
@@ -209,7 +209,7 @@ function buildBrowserModelStatus(settings = _cachedSettings, geminiInfo = _gemin
     setup_instructions: [
       'Add GEMINI_API_KEY in Vercel Project Settings -> Environment Variables (do NOT prefix with VITE_), then redeploy.',
       'For local dev, add GEMINI_API_KEY=<your-key> in .env and run the FastAPI backend (`npm run backend`).',
-      'Optional: set GEMINI_MODEL=gemini-3.5-flash-lite (default) or gemini-3.8-flash on the server.',
+      'Optional: set GEMINI_MODEL=gemini-flash-lite-latest (default) or gemini-3.8-flash on the server.',
     ],
   };
 }
