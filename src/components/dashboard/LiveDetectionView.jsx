@@ -421,13 +421,14 @@ export default function LiveDetectionView({
       mediaStreamRef.current = stream;
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
-        await videoRef.current.play().catch(() => {});
+        videoRef.current.play().catch(() => {});
       }
 
-      await refreshBrowserDevices();
-      await connectCamera(selectedCamera.id).catch(() => {});
       setCamStatus('connected');
-      onCamerasChanged();
+      refreshBrowserDevices().catch(() => {});
+      connectCamera(selectedCamera.id)
+        .then(() => onCamerasChanged())
+        .catch(() => {});
       return true;
     } catch (err) {
       setCamStatus('error');
